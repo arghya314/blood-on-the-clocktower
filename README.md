@@ -31,9 +31,9 @@ The launcher opens GitHub’s browser sign-in if needed, creates a public reposi
 1. The Storyteller opens the published lobby and chooses **Create table**. A laptop with a stable connection works well. Keep the Storyteller tab open and the computer awake for the whole session.
 2. Select **Invite friends** and paste the room link into a private Discord channel or group chat. Each player opens the link in a separate browser or device and takes a seat. Anyone with the room invitation can join while seating is open.
 3. Add the script your group is using. Select the characters for this game and deal them privately. Each player can reveal their own character. The Storyteller can privately message a player during the night and open nominations and votes during the day.
-4. Enable the optional camera or microphone in the app when you want to join the call. If someone’s browser or network has trouble with media, your group can use a Discord voice/video channel alongside the tabletop. The Storyteller can add its channel link in **Table settings**.
+4. Join your group’s Discord voice channel for audio or video. The Storyteller can add a Discord channel link or server invite during setup or in **Table settings**. Players can then select **Open Discord** at the table.
 
-GitHub Pages serves the app files. During play your Storyteller’s browser runs the table, and the other browsers connect over WebRTC. The app uses PeerJS Cloud for signaling. Free hosting and signaling depend on those services continuing to operate. A friend can join from a browser on another network when WebRTC can establish a connection. The optional group call shares media with the authenticated people who join that call. Use the private Storyteller messages for secret night information.
+GitHub Pages serves the app files. During play your Storyteller’s browser runs the table, and the other browsers exchange game updates over WebRTC. The app uses PeerJS Cloud for signaling. Free hosting and signaling depend on those services continuing to operate. A friend can join from a browser on another network when WebRTC can establish a connection. Use the private Storyteller messages for secret night information.
 
 ### If a player cannot join
 
@@ -41,8 +41,8 @@ After updating the site, refresh the original Storyteller tab, resume that table
 
 If the connection still fails, the Storyteller can choose **Add a player on Discord** while the table is gathering. Enter the player's name, assign or deal characters, select that player's seat, and choose **Copy private seat link**. Send the link privately to that player. It opens their character card on GitHub Pages, even when their browser cannot connect to yours. Anyone who receives the link can read that card. Send a fresh link after a character or status change. The player nominates and votes on your group call, and the Storyteller enters their choices. Connected players can keep using their live seats.
 
-For a whole group playing this way, select **Seat everyone by group call** when creating the table. The Storyteller can manage the game without a live connection to the other browsers. Use your existing Discord voice or video call, or another group call. The table and private cards require no additional account.
+For a whole group playing this way, select **Seat everyone by group call** when creating the table. The Storyteller can manage the game without a live connection to the other browsers. Use your existing Discord voice or video call. The table and private cards require no additional account.
 
-For groups that already have their own TURN relay, **How to play → Connection settings** accepts its address and credentials for live connections. These settings stay in that browser tab. [PeerJS connection FAQ](https://peerjs.com/client/faq)
+For groups that already have their own TURN relay, **How to play → Connection settings** accepts its address and credentials for live game updates. These settings stay in that browser tab. [PeerJS connection FAQ](https://peerjs.com/client/faq)
 
 The publication contains application code, the original lobby illustration and the vendored PeerJS client. Live character assignments and players’ seat credentials are created in the browsers during play. The game room link is the one to send to your friends.
