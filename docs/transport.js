@@ -52,31 +52,6 @@ function withTimeout(promise, ms, message, cleanup) {
   });
   return Promise.race([promise,timeout]).finally(()=>clearTimeout(timer));
 }
-function normalizedSignal(input) {
-  if (!input || typeof input !== 'object') fail(400,'Invalid camera signal.');
-  if ('description' in input) {
-    const d = input.description;
-    if (!['offer','answer'].includes(d?.type) || typeof d.sdp !== 'string' || d.sdp.length > 65536) fail(400,'Invalid media description.');
-    return {description:{type:d.type,sdp:d.sdp}};
-  }
-  if (!('candidate' in input)) fail(400,'Invalid camera signal.');
-  const c = input.candidate;
-  if (c === null) return {candidate:null};
-  if (!c || typeof c.candidate !== 'string' || c.candidate.length > 4096) fail(400,'Invalid ICE candidate.');
-  const out = {candidate:c.candidate};
-  for (const key of ['sdpMid','usernameFragment']) {
-    if (c[key] != null) {
-      if (typeof c[key] !== 'string' || c[key].length > 256) fail(400,'Invalid ICE candidate.');
-      out[key] = c[key];
-    }
-  }
-  if (c.sdpMLineIndex != null) {
-    if (!Number.isInteger(c.sdpMLineIndex) || c.sdpMLineIndex<0 || c.sdpMLineIndex>65535) fail(400,'Invalid ICE candidate.');
-    out.sdpMLineIndex = c.sdpMLineIndex;
-  }
-  return {candidate:out};
-}
-
 // Dependency injection lets independent browser instances share a test signaling network.
 export function createTableTransport(runtime = globalThis) {
   const location = runtime.location?.href ?? 'https://localhost/';
@@ -86,7 +61,7 @@ export function createTableTransport(runtime = globalThis) {
   const invitedCode = (here.searchParams.get('room') || '').toUpperCase();
   const invitedKey = new URLSearchParams(here.hash.slice(1)).get('key');
   const memories = new Map(), hosts = new Map(), guests = new Map();
-  const starting = new Map(), listeners = new Map(), cooldowns = new Map(), joinTickets = new Map();
+  const starting = new Map(), cooldowns = new Map(), joinTickets = new Map();
   const reloaded = runtime.performance?.getEntriesByType?.('navigation')?.[0]?.type === 'reload';
   if (!reloaded) {
     // A new or duplicated tab can inherit its opener's sessionStorage.
@@ -129,23 +104,6 @@ export function createTableTransport(runtime = globalThis) {
     if (pin) link.hash = 'key='+encodeURIComponent(pin);
     return link.href;
   }
-  function fire(key,event) {
-    for (const fn of listeners.get(key) || []) {
-      try { fn(event); } catch { /* Each media subscriber is isolated. */ }
-    }
-  }
-  function subscribeMedia(session,fn) {
-    const key = session.code+':'+session.token;
-    if (typeof fn !== 'function') throw new TypeError('Expected a media listener.');
-    if (!listeners.has(key)) listeners.set(key,new Set());
-    listeners.get(key).add(fn);
-    return () => {
-      const callbacks = listeners.get(key);
-      callbacks?.delete(fn);
-      if (!callbacks?.size) listeners.delete(key);
-    };
-  }
-
   function makePeer(id) {
     const Peer = runtime.Peer;
     if (!Peer) fail(503,'The peer connection library could not load. Reload this page.');
@@ -186,7 +144,7 @@ export function createTableTransport(runtime = globalThis) {
     function resumeSignaling() {
       if (peer.destroyed) return;
       // A suspended device may wake up with an apparently open, stale socket.
-      // PeerJS disconnects signaling separately from established data/media.
+      // PeerJS disconnects signaling separately from established game data channels.
       if (peer.open && !peer.disconnected) peer.disconnect();
       if (peer.disconnected) reconnect();
     }
@@ -218,58 +176,19 @@ export function createTableTransport(runtime = globalThis) {
     return view;
   }
   function activate(c,record,peer,privateKey,release) {
-    const host = {record,peer,local:{},members:new Map(),channels:new Set(),privateKey};
+    const host = {record,channels:new Set()};
     hosts.set(c,host);
     function closeHost() {
       if (hosts.get(c)!==host) return;
       hosts.delete(c);
-      for (const member of host.members.values()) {
-        try { member.send({type:'media:disconnect'}); } catch {}
-      }
-      host.members.clear();
       for (const ch of host.channels) ch.close();
       release();
     }
     if (peer) monitorSignaling(peer,closeHost);
     else runtime.addEventListener?.('pagehide',closeHost,{once:true});
-    function emitPresence() {
-      const participants = Array.from(host.members.values(),m=>({id:m.id,name:m.name,epoch:m.epoch,camera:m.camera,mic:m.mic}));
-      for (const m of host.members.values()) {
-        try { m.send({type:'media:presence',participants}); } catch {}
-      }
-    }
-    function dropChannel(ch) {
-      for (const [id,m] of host.members) {
-        if (m.owner===ch) {host.members.delete(id); emitPresence(); break;}
-      }
-    }
-    function media(me,event,owner,send) {
-      if (!event || !noncePattern.test(event.epoch || '')) fail(400,'Invalid call session.');
-      const current = host.members.get(me.id);
-      if (event.type==='media:join' || event.type==='media:status') {
-        if (typeof event.camera !== 'boolean' || typeof event.mic !== 'boolean') fail(400,'Invalid media status.');
-        if (event.type==='media:status' && (!current || current.owner!==owner || current.epoch!==event.epoch)) fail(409,'Rejoin the call.');
-        if (event.type==='media:join' && current && current.owner!==owner) {
-          try { current.send({type:'media:disconnect'}); } catch {}
-        }
-        host.members.set(me.id,{id:me.id,name:me.name,owner,send,epoch:event.epoch,camera:event.camera,mic:event.mic});
-        emitPresence();
-        return;
-      }
-      if (event.type==='media:leave') {
-        if (current && current.owner===owner && current.epoch===event.epoch) {host.members.delete(me.id);emitPresence();}
-        return;
-      }
-      if (event.type!=='media:signal') fail(400,'Unknown media action.');
-      const to = host.members.get(event.to);
-      if (!current || current.owner!==owner || current.epoch!==event.epoch || !to || to.id===me.id || to.epoch!==event.toEpoch) {
-        fail(409,'The other person is no longer in this call session.');
-      }
-      to.send({type:'media:signal',from:me.id,epoch:current.epoch,toEpoch:to.epoch,signal:normalizedSignal(event.signal)});
-    }
-    host.run = (op,body,token,owner,send,joinKey) => {
+    host.run = (op,body,token,localRequest,joinKey) => {
       const old = host.record;
-      if (old.callOnlyTable && (op==='join' || op==='media')) {
+      if (old.callOnlyTable && op==='join') {
         fail(409,'This is a call-only table. Join your group call so the Storyteller can manage your seat.');
       }
       if (op==='join') {
@@ -287,9 +206,8 @@ export function createTableTransport(runtime = globalThis) {
       }
       if (!tokenPattern.test(token||'')) fail(401,'Rejoin the table to continue.');
       const view = recordView(old,token);
-      if (owner!==host.local && view.me.isHost) fail(403,'The Storyteller uses the browser hosting this table.');
+      if (!localRequest && view.me.isHost) fail(403,'The Storyteller uses the browser hosting this table.');
       if (op==='get') return {view};
-      if (op==='media') { media(view.me,body,owner,send); return {}; }
       if (op!=='action') fail(400,'Unknown table action.');
       const next = structuredClone(old);
       applyAction(next.room,token,body);
@@ -299,12 +217,6 @@ export function createTableTransport(runtime = globalThis) {
       }
       save('host:'+c,JSON.stringify(next),true);
       host.record = next;
-      if (body.type==='remove' && host.members.has(body.playerId)) {
-        const removed = host.members.get(body.playerId);
-        host.members.delete(body.playerId);
-        try { removed.send({type:'media:disconnect'}); } catch {}
-        emitPresence();
-      }
       return {view:recordView(next,token)};
     };
     if (!peer) return host;
@@ -314,7 +226,7 @@ export function createTableTransport(runtime = globalThis) {
       const timer = setTimeout(()=>{ if (!seat) ch.close(); },30000);
       const cleanup = ()=>{
         if (closed) return;
-        closed = true;clearTimeout(timer);host.channels.delete(ch);dropChannel(ch);
+        closed = true;clearTimeout(timer);host.channels.delete(ch);
       };
       ch.on('close',cleanup);
       ch.on('error',cleanup);
@@ -330,7 +242,7 @@ export function createTableTransport(runtime = globalThis) {
           if (!proven || msg.kind!=='rpc' || !noncePattern.test(msg.id || '')) return;
           if (JSON.stringify(msg).length > 150000) fail(413,'The table request is too large.');
           if (seat && (msg.op==='join' || msg.token!==seat)) fail(403,'This connection already belongs to a different seat.');
-          const data = host.run(msg.op,msg.body,msg.token,ch,e=>ch.send({kind:'event',event:e}),msg.joinKey);
+          const data = host.run(msg.op,msg.body,msg.token,false,msg.joinKey);
           seat = msg.op==='join' ? data.token : msg.token;
           clearTimeout(timer);
           ch.send({kind:'reply',id:msg.id,status:msg.op==='join'?201:200,body:data});
@@ -389,13 +301,12 @@ export function createTableTransport(runtime = globalThis) {
     const pin = expectedPin(c,restoring);
     let peer,ch;
     const pending = new Map();
-    const client = {token:null,dead:false};
+    const client = {dead:false};
     let rejectReady;
     function close(error = connectionError('session-interrupted')) {
       if (client.dead) return;
       client.dead=true;
       if (error.status===503) cooldowns.set(key,{until:Date.now()+1500,error});
-      if (client.token) fire(c+':'+client.token,{type:'media:disconnect'});
       for (const p of pending.values()) p.reject(error);
       pending.clear();
       rejectReady?.(error);
@@ -436,7 +347,6 @@ export function createTableTransport(runtime = globalThis) {
             return;
           }
           if (!verified) return;
-          if (msg.kind==='event' && client.token && msg.event) fire(c+':'+client.token,msg.event);
           if (msg.kind==='reply' && pending.has(msg.id)) {
             const p=pending.get(msg.id);
             pending.delete(msg.id);
@@ -509,7 +419,7 @@ export function createTableTransport(runtime = globalThis) {
     if (op!=='join' && local && local.room.host.token===token) {
       if (!local.callOnlyTable) expectedPin(c,true);
       const host = await startHost(c,local,false);
-      const data = host.run(op,body,token,host.local,e=>fire(c+':'+token,e));
+      const data = host.run(op,body,token,true);
       return {status:200,body:data};
     }
     if (local?.callOnlyTable && !(invitedCode===c && invitedKey)) {
@@ -519,19 +429,13 @@ export function createTableTransport(runtime = globalThis) {
     const ticket = joining ? joinId(c,body?.name) : null;
     const key = c+':'+(token || ticket);
     const client = await guest(c,key,!joining);
-    if (token) client.token=token;
     const result = await client.rpc(op,body,token,ticket);
     if (joining && result.status===201) {
       finishJoin(c,body?.name);
-      client.token=result.body.token;
-      guests.set(c+':'+client.token,Promise.resolve(client));
+      guests.set(c+':'+result.body.token,Promise.resolve(client));
       guests.delete(key);
     }
     return result;
-  }
-  async function sendMedia(session,event) {
-    const result = await run(session.code,'media',event,session.token);
-    if (result.status>=400) fail(result.status,result.body?.error || 'Call connection failed.');
   }
   async function tableFetch(path,options={}) {
     try {
@@ -570,6 +474,6 @@ export function createTableTransport(runtime = globalThis) {
       return response(e.status,{error:e.error});
     }
   }
-  return {tableFetch,inviteUrl,subscribeMedia,sendMedia};
+  return {tableFetch,inviteUrl};
 }
-export const {tableFetch,inviteUrl,subscribeMedia,sendMedia} = createTableTransport();
+export const {tableFetch,inviteUrl} = createTableTransport();

@@ -42,7 +42,7 @@ export function startRoom(session) {
   if (lobby) lobby.hidden = true;
   let view = session.view, tab = 'table', selection = '', reveal = false, list = false, grimoire = false;
   let modal = null, active = true, busy = false, epoch = 0, timer = null, toastTimer = null, lastError = '', first = true;
-  let seenMessages = new Set(), stopVideo = null, lastDiscordUrl = '';
+  let seenMessages = new Set();
   const api = '/api/rooms/'+encodeURIComponent(session.code);
   const get = sel => root.querySelector(sel);
   const person = id => view.players.find(p=>p.id === id);
@@ -54,7 +54,6 @@ export function startRoom(session) {
     active=false; epoch++; clearTimeout(timer); clearTimeout(toastTimer);
     root.removeEventListener('click',click); root.removeEventListener('submit',submit); root.removeEventListener('change',change);
     document.removeEventListener('visibilitychange',visibility);
-    stopVideo?.(); stopVideo = null;
     root.querySelector('dialog[open]')?.close();
     root.innerHTML=''; root.hidden=true;
   }
@@ -118,10 +117,19 @@ export function startRoom(session) {
       return false;
     } finally {busy=false; if(active) {if(submitBtn) submitBtn.disabled=false; schedule(400);} }
   }
+  function discordAction() {
+    if(view.discordUrl) {
+      let url;
+      try { url=new URL(view.discordUrl); } catch { return ''; }
+      if(url.protocol!=='https:' || !['discord.com','www.discord.com','discord.gg'].includes(url.hostname)) return '';
+      return '<a class="botc-btn botc-discord-action" href="'+esc(url.href)+'" target="_blank" rel="noopener noreferrer">'+ico('voice')+' Open Discord</a>';
+    }
+    return host()&&view.phase!=='ended'?btn('settings',ico('voice')+' Add Discord link','botc-discord-action'):'';
+  }
   function top() {
     return '<div class="botc-top">'+btn('back',ico('back',15)+' Lobby','botc-quiet')+
       '<div class="botc-top-actions">'+(host()?btn('settings',ico('settings')+'<span>Table settings</span>','botc-quiet'):'')+(view.callOnlyTable?'':btn('invite',ico('share')+' Invite friends','botc-gold'))+'</div></div>'+
-      '<div class="botc-heading"><div><p class="botc-eyebrow">'+(view.callOnlyTable?'PLAYING OVER A CALL':'PRIVATE TABLE <span> / </span> '+esc(view.code))+'</p><h1>'+esc(view.title)+'</h1><p class="botc-sub">'+(view.callOnlyTable?'Add your players, then send each person their private seat link.':host()?'You are the Storyteller. Keep this browser tab open to host.':'Hosted by '+esc(view.hostName)+'.')+'</p></div><span class="botc-pill">'+ico(phaseIcon(),15)+esc(phaseTitle())+'</span></div>'+
+      '<div class="botc-heading"><div><p class="botc-eyebrow">'+(view.callOnlyTable?'PLAYING OVER A CALL':'PRIVATE TABLE <span> / </span> '+esc(view.code))+'</p><h1>'+esc(view.title)+'</h1><p class="botc-sub">'+(view.callOnlyTable?'Add your players, then send each person their private seat link.':host()?'You are the Storyteller. Keep this browser tab open to host.':'Hosted by '+esc(view.hostName)+'.')+'</p>'+discordAction()+'</div><span class="botc-pill">'+ico(phaseIcon(),15)+esc(phaseTitle())+'</span></div>'+
       (lastError?'<div class="botc-callout botc-error" role="status">'+esc(lastError)+'</div>':'');
   }
   function seat(p,i,n) {
@@ -137,15 +145,10 @@ export function startRoom(session) {
   }
   function board() {
     const count=view.players.length, alive=view.players.filter(p=>p.alive).length, n=Math.max(6,count);
-    let voice='';
-    if(view.discordUrl) {
-      let u; try {u=new URL(view.discordUrl);} catch{}
-      if(u?.protocol==='https:' && /(^|\.)(discord\.com|discord\.gg)$/.test(u.hostname)) voice='<a class="botc-btn botc-quiet" href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">'+ico('voice')+' Open Discord</a>';
-    } else if(host()) voice=btn('settings',ico('voice')+' Link Discord','botc-quiet');
     const roster = '<div class="botc-roster">'+(count?view.players.map((p,i)=>'<button class="botc-roster-row" data-act="seat" data-id="'+esc(p.id)+'"><span class="botc-roster-no">'+String(i+1).padStart(2,'0')+'</span><span>'+esc(p.name)+(p.id===view.me.id?' <small>· You</small>':'')+(host()&&grimoire?'<span class="botc-roster-role">'+esc(p.role||'Unassigned')+'</span>':'')+'</span><small>'+(!p.alive?'Dead':p.id===view.blockId?'On the block':'Alive')+'</small></button>').join(''):'<p class="botc-muted">'+(view.callOnlyTable?'Add players from your group call to seat them here.':'Seats will appear as friends join.')+'</p>')+'</div>';
     const shortHint=view.phase==='lobby'?'Waiting for the Storyteller':view.phase==='ended'?(view.outcome||'Session complete'):view.ballot?'Vote in progress':view.phase==='night'?'Town is asleep':view.blockId?who(view.blockId)+' is on the block':'Town is awake';
     const circle='<div class="botc-orbit'+(count>12?' botc-dense':'')+(count>18?' botc-crowded':'')+'"><div class="botc-ring" aria-hidden="true"></div><div class="botc-center"><span class="botc-phase-icon">'+ico(phaseIcon(),33)+'</span><strong>'+esc(phaseTitle())+'</strong><span>'+esc(shortHint)+'</span></div>'+Array.from({length:n},(_,i)=>seat(view.players[i],i,n)).join('')+'</div>';
-    return '<section class="botc-board"><div class="botc-board-head"><div><p class="botc-eyebrow">SEATING</p><h2 class="botc-section-title">Town square</h2></div><div class="botc-board-actions">'+(host()?'<button class="botc-btn botc-quiet botc-roles-toggle" type="button" data-act="grimoire" aria-pressed="'+grimoire+'">'+ico('lock',15)+(grimoire?' Hide characters':' Show characters')+'</button>':'')+'<button class="botc-iconbtn" data-act="layout" title="'+(list?'Show seating circle':'Show seat list')+'" aria-label="'+(list?'Show seating circle':'Show seat list')+'">'+ico(list?'circle':'list')+'</button></div></div>'+(list?roster:circle)+'<div class="botc-board-foot"><span class="botc-meta">'+ico('people',17)+count+' seated'+(view.phase==='lobby'?'':' · '+alive+' alive')+'</span>'+voice+'</div></section>';
+    return '<section class="botc-board"><div class="botc-board-head"><div><p class="botc-eyebrow">SEATING</p><h2 class="botc-section-title">Town square</h2></div><div class="botc-board-actions">'+(host()?'<button class="botc-btn botc-quiet botc-roles-toggle" type="button" data-act="grimoire" aria-pressed="'+grimoire+'">'+ico('lock',15)+(grimoire?' Hide characters':' Show characters')+'</button>':'')+'<button class="botc-iconbtn" data-act="layout" title="'+(list?'Show seating circle':'Show seat list')+'" aria-label="'+(list?'Show seating circle':'Show seat list')+'">'+ico(list?'circle':'list')+'</button></div></div>'+(list?roster:circle)+'<div class="botc-board-foot"><span class="botc-meta">'+ico('people',17)+count+' seated'+(view.phase==='lobby'?'':' · '+alive+' alive')+'</span></div></section>';
   }
   function panelHead(icon,title,hint='') {
     return '<div class="botc-pane-head"><span class="botc-pane-glyph">'+ico(icon,21)+'</span><div><h3>'+esc(title)+'</h3>'+(hint?'<p class="botc-muted">'+esc(hint)+'</p>':'')+'</div></div>';
@@ -215,25 +218,11 @@ export function startRoom(session) {
     const pane=tab==='messages'?messagesPane():tab==='script'?scriptPane():tab==='history'?panelHead('book','Table history')+'<ol class="botc-log">'+view.log.slice().reverse().map(e=>'<li>'+esc(e.text)+'</li>').join('')+'</ol>':tablePanel()+roleCard();
     return '<aside class="botc-console"><div class="botc-board-head"><div><p class="botc-eyebrow">'+(host()?'STORYTELLER':'PLAYER')+'</p><h2 class="botc-section-title">'+(host()?'Storyteller’s desk':'Your desk')+'</h2></div>'+ico(host()?'crown':'book',25)+'</div><nav class="botc-tabs" aria-label="Room tools">'+tabs+'</nav><div class="botc-pane">'+pane+'</div></aside>';
   }
-  async function startVideo() {
-    const panel=get('#room-call');
-    try {
-      const {mountVideo}=await import('./video.js');
-      if(!active || !panel.isConnected) return;
-      lastDiscordUrl=view.discordUrl || '';
-      stopVideo=mountVideo(panel,{...session,view},{discordUrl:lastDiscordUrl});
-    } catch {
-      if(!active || !panel.isConnected) return;
-      panel.innerHTML='<div class="botc-call-fallback"><h2>Table call</h2><p>Video could not load. You can keep playing and use Discord for voice.</p>'+btn('retryVideo','Retry video')+'</div>';
-    }
-  }
   function render() {
     if(!active || !view) return;
     if(first) {
-      root.innerHTML='<div class="botc-shell"><div class="botc-room-header"></div><section id="room-call" aria-label="Table call"></section><div class="botc-screen"></div><div class="botc-flash" role="status" hidden></div><dialog class="botc-dialog"></dialog></div>';
+      root.innerHTML='<div class="botc-shell"><div class="botc-room-header"></div><div class="botc-screen"></div><div class="botc-flash" role="status" hidden></div><dialog class="botc-dialog"></dialog></div>';
       first=false; document.title=view.title+' · Blood on the Clocktower';
-      if(view.callOnlyTable) get('#room-call').hidden=true;
-      else startVideo();
     }
     const screen=get('.botc-screen'), header=get('.botc-room-header');
     const focused=(screen.contains(document.activeElement)||header.contains(document.activeElement))?document.activeElement:null;
@@ -241,10 +230,6 @@ export function startRoom(session) {
     const thread=get('.botc-thread'), scroll=thread?thread.scrollTop:null, atEnd=!thread||thread.scrollHeight-thread.scrollTop-thread.clientHeight<20;
     header.innerHTML=top();
     screen.innerHTML='<div class="botc-layout">'+board()+consoleView()+'</div>';
-    if(stopVideo && lastDiscordUrl!==(view.discordUrl || '')) {
-      lastDiscordUrl=view.discordUrl || '';
-      stopVideo.updateDiscord?.(lastDiscordUrl);
-    }
     if(prev) Array.from(root.querySelectorAll('.botc-room-header [data-act],.botc-screen [data-act]')).find(el=>el.dataset.act===prev.act && el.dataset.id===prev.id && el.dataset.key===prev.key)?.focus({preventScroll:true});
     const freshThread=get('.botc-thread'); if(freshThread) freshThread.scrollTop=atEnd?freshThread.scrollHeight:scroll;
   }
@@ -364,18 +349,16 @@ export function startRoom(session) {
       return;
     }
     const el=e.target.closest('[data-act]'); if(!el || el.disabled || busy) return;
-    if(el.closest('#room-call') && el.dataset.act!=='retryVideo') return;
     const act=el.dataset.act;
     switch(act) {
       case 'back': leave(); break;
-      case 'retryVideo': if(!view.callOnlyTable) startVideo(); break;
       case 'invite':
         if(view.callOnlyTable) break;
         open('invite','Invite friends','<p class="botc-muted">Share this link in your group’s Discord channel. Friends can also enter the room code in the lobby.</p><div class="botc-invite-code">'+esc(view.code)+'</div>'+label('Room invite link','<input readonly value="'+esc(roomHref())+'">')+btn('copy',ico('share')+' Copy room link','botc-primary')); break;
       case 'copy': copy(roomHref()); break;
       case 'settings':
         if(view.phase==='ended'){ open('settings','Table settings','<p class="botc-muted">This game has ended. Prepare another game to change table settings.</p>'); break; }
-        open('discord','Table settings',label('Discord voice channel or invite','<input name="url" type="url" placeholder="https://discord.gg/…" maxlength="300" value="'+esc(view.discordUrl)+'">')+'<p class="botc-caption">Players can open this voice channel from the town square. The table is saved in this browser. If you lose the connection, reopen Blood on the Clocktower here and return to your table.</p>'+btn('end','End game…','botc-danger'),'Save settings'); break;
+        open('discord','Table settings',label('Discord voice channel or invite','<input name="url" type="url" placeholder="https://discord.gg/…" maxlength="180" value="'+esc(view.discordUrl)+'">')+'<p class="botc-caption">Use a Discord server invite or a link to a voice channel. The table is saved in this browser. If you lose the connection, reopen Blood on the Clocktower here and return to your table.</p>'+btn('end','End game…','botc-danger'),'Save settings'); break;
       case 'addCallSeat':
         open('addCallSeat','Add a player on Discord',label('Player name','<input name="name" required maxlength="32" autocomplete="off" placeholder="Name at the table">')+'<p class="botc-caption">Use any group call. This player can see a private character card and tell you their nominations and votes on the call.</p>','Add player'); break;
       case 'privateSeat': copyPrivateSeat(); break;

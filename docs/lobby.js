@@ -218,15 +218,15 @@ const forms = {
   guide: '<h2 id="botc-lobby-dialog-title">How to play</h2>'+
     '<ol class="botc-help-steps"><li><strong>Gather your group.</strong> One friend creates a table as Storyteller. Everyone opens that table’s invite and chooses a name to join. To try a player seat yourself, open the invite in a second tab.</li>'+
     '<li><strong>Prepare the night.</strong> The Storyteller brings a script, deals characters, and sends private information. Each player can reveal their own character at their seat.</li>'+
-    '<li><strong>Meet in the square.</strong> Join the table’s voice or video call, make nominations, and vote. The Storyteller runs character abilities and announces the outcome.</li></ol>'+
+    '<li><strong>Meet in the square.</strong> Talk with your group on Discord. Use the table to nominate and vote. The Storyteller runs character abilities and announces the outcome.</li></ol>'+
     '<p><strong>Returning to a seat?</strong> Reopen the table in the same browser on the same device. The Storyteller’s browser keeps the game record. Clearing its site data removes that copy.</p>'+
     '<p class="botc-setup-links"><a href="https://script.bloodontheclocktower.com/" target="_blank" rel="noopener noreferrer">Build or export a script in the official Blood on the Clocktower script tool</a></p>'+
-    '<div class="botc-help-links"><button class="botc-help-link" type="button" data-open="voice">Voice and video</button><button class="botc-help-link" type="button" data-open="relay">Connection settings</button></div>',
-  voice: '<h2 id="botc-lobby-dialog-title">Voice and video</h2>'+
-    '<h3>Call at the table</h3><p>Join the call inside your table and allow access to your microphone when prompted. Turn on your camera if you want the group to see you.</p>'+
-    '<h3>Use Discord</h3><p>The Storyteller can add a Discord channel link or server invite when creating the table. Use <em>Open Discord</em> from the table and join your group’s call there.</p>',
+    '<div class="botc-help-links"><button class="botc-help-link" type="button" data-open="voice">Discord voice and video</button><button class="botc-help-link" type="button" data-open="relay">Connection settings</button></div>',
+  voice: '<h2 id="botc-lobby-dialog-title">Discord voice and video</h2>'+
+    '<p>Gather in a Discord voice channel for game chat. You can turn on your camera in Discord and keep the tabletop open in your browser.</p>'+
+    '<h3>Link your channel</h3><p>The Storyteller can paste a Discord channel link or server invite when creating the table or later in <em>Table settings</em>. Players can then select <em>Open Discord</em> from the table.</p>',
   relay: '<h2 id="botc-lobby-dialog-title">Connection settings</h2>'+
-    '<p>Most tables connect automatically. If your network blocks direct connections and you have your own TURN relay, enter its settings for this tab.</p>'+
+    '<p>Most tables connect automatically. If your network blocks live game updates and you have your own TURN relay, enter its settings for this tab.</p>'+
     '<form data-mode="relay" autocomplete="off"><label>TURN server address<input name="url" type="text" placeholder="turns:relay.example.org:5349" required autocapitalize="none" spellcheck="false"></label>'+
     '<label>Relay username<input name="username" type="text" autocapitalize="none" spellcheck="false"></label>'+
     '<label>Relay password<input name="credential" type="password" autocomplete="off"></label>'+formError+

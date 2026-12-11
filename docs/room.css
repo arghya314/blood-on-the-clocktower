@@ -40,7 +40,7 @@
 #room :is(.botc-gold,.botc-primary):hover:not(:disabled) {background: #efce94; border-color: #f4dab1}
 #room .botc-quiet {border-color: transparent; background: transparent; color: #d6c9c9}
 #room .botc-top > .botc-quiet {padding-inline-start: .35rem}
-#room .botc-board-foot .botc-quiet {border-color: #534450; font-size: .87rem !important}
+#room .botc-discord-action {margin-top: .7rem; color: #e6d7fb; border-color: #756481; background: #352b3c}
 #room .botc-danger {background: #3d252e; color: #f1bac8; border-color: #734654}
 #room .botc-danger:hover:not(:disabled) {background: #512e39; border-color: #b36e82}
 #room .botc-iconbtn {width: 40px; padding: 0; border-radius: 50%; flex: none; color: #d5bb96; background: #282129}
@@ -235,9 +235,6 @@
   #room .botc-board-actions .botc-iconbtn {width: 35px; min-height: 39px}
 }
 
-#room #room-call {min-width: 0; margin: 0 0 clamp(1.15rem,2vw,1.75rem)}
-#room .botc-call-fallback {padding: 1rem 1.25rem; border: 1px solid var(--line); border-radius: 11px; background: var(--panel)}
-#room .botc-call-fallback p {margin: .4rem 0 .8rem; color: var(--muted); line-height: 1.45}
 
 #room .botc-private-link {display:grid; gap:.45rem; padding:.75rem; background:#29222b; border:1px solid var(--soft-line); border-radius:7px}
 #room .botc-private-link .botc-btn {justify-self:start}
