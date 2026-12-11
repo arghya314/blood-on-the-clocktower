@@ -42,7 +42,7 @@ export function startRoom(session) {
   if (lobby) lobby.hidden = true;
   let view = session.view, tab = 'table', selection = '', reveal = false, list = false, grimoire = false;
   let modal = null, active = true, busy = false, epoch = 0, timer = null, toastTimer = null, lastError = '', first = true;
-  let seenMessages = new Set();
+  let seenMessages = new Set(), shareVersion = null;
   const api = '/api/rooms/'+encodeURIComponent(session.code);
   const get = sel => root.querySelector(sel);
   const person = id => view.players.find(p=>p.id === id);
@@ -171,6 +171,12 @@ export function startRoom(session) {
       callHand(b)+'<div class="botc-stack">'+(host()?(b.currentId?btn('advanceVote','Count '+esc(who(b.currentId))+'’s hand','botc-primary'):'')+btn('closeBallot','Finish count',b.currentId?'':'botc-primary'):
       btn('vote',ico('hand')+(b.myVote?' Lower my hand':' Raise my hand'),'botc-primary',!canVote)+(!canVote?'<p class="botc-muted">'+(b.lockedIds.includes(view.me.id)?'Your hand has been counted.':'Your dead vote has been spent.')+'</p>':self && !self.alive?'<p class="botc-muted">A counted raised hand spends your one dead vote.</p>':''))+'</div>';
   }
+  function privateSeatLinks() {
+    const seats=view.players.filter(p=>p.callOnly);
+    if(!seats.length) return '';
+    const buttons=seats.map(p=>'<button type="button" class="botc-btn" data-act="sharePrivateSeat" data-id="'+esc(p.id)+'">'+ico('lock')+' Share '+esc(p.name)+'’s private seat link</button>').join('');
+    return '<section class="botc-role-box"><h3>Private seat links</h3><div class="botc-stack">'+buttons+'</div></section>';
+  }
   function tablePanel() {
     const me=person(view.me.id);
     if(view.ballot) return ballotPanel();
@@ -215,7 +221,7 @@ export function startRoom(session) {
     if(tab==='messages') seenMessages=new Set(incoming.map(m=>m.id));
     const items=[['table',host()?'Controls':'My seat'],...(view.callOnlyTable?[]:[['messages','Messages']]),['script','Script'],['history','History']];
     const tabs=items.map(([k,t])=>'<button type="button" data-act="tab" data-key="'+k+'" class="botc-tab '+(tab===k?'is-on':'')+'" aria-pressed="'+(tab===k)+'">'+t+(k==='messages'&&newCount&&tab!=='messages'?' <span class="botc-counter">'+newCount+'</span>':'')+'</button>').join('');
-    const pane=tab==='messages'?messagesPane():tab==='script'?scriptPane():tab==='history'?panelHead('book','Table history')+'<ol class="botc-log">'+view.log.slice().reverse().map(e=>'<li>'+esc(e.text)+'</li>').join('')+'</ol>':tablePanel()+roleCard();
+    const pane=tab==='messages'?messagesPane():tab==='script'?scriptPane():tab==='history'?panelHead('book','Table history')+'<ol class="botc-log">'+view.log.slice().reverse().map(e=>'<li>'+esc(e.text)+'</li>').join('')+'</ol>':tablePanel()+(host()?privateSeatLinks():roleCard());
     return '<aside class="botc-console"><div class="botc-board-head"><div><p class="botc-eyebrow">'+(host()?'STORYTELLER':'PLAYER')+'</p><h2 class="botc-section-title">'+(host()?'Storyteller’s desk':'Your desk')+'</h2></div>'+ico(host()?'crown':'book',25)+'</div><nav class="botc-tabs" aria-label="Room tools">'+tabs+'</nav><div class="botc-pane">'+pane+'</div></aside>';
   }
   function render() {
@@ -232,6 +238,7 @@ export function startRoom(session) {
     screen.innerHTML='<div class="botc-layout">'+board()+consoleView()+'</div>';
     if(prev) Array.from(root.querySelectorAll('.botc-room-header [data-act],.botc-screen [data-act]')).find(el=>el.dataset.act===prev.act && el.dataset.id===prev.id && el.dataset.key===prev.key)?.focus({preventScroll:true});
     const freshThread=get('.botc-thread'); if(freshThread) freshThread.scrollTop=atEnd?freshThread.scrollHeight:scroll;
+    if(modal==='shareSeat') refreshPrivateSeatLink();
   }
   function open(kind,title,body,submitText='',style='botc-primary') {
     const dlg=get('.botc-dialog');
@@ -244,7 +251,7 @@ export function startRoom(session) {
   }
   function close() { const d=get('.botc-dialog'); if(d?.open) d.close(); modal=null; }
   function label(title,input) {return '<label class="botc-label"><span>'+esc(title)+'</span>'+input+'</label>';}
-  function seatDialog(id) {
+  function seatDialog(id,returnToShare=false) {
     const p=person(id); if(!p) return;
     selection=id; render();
     const n=view.players.indexOf(p);
@@ -252,7 +259,7 @@ export function startRoom(session) {
     if(!host()) {open('seat',p.name,summary+(id===view.me.id?'<p>This is your seat.</p>':'')); return;}
     const privateLink=p.callOnly?'<div class="botc-private-link">'+btn('privateSeat',ico('lock')+' Copy private seat link')+'<p class="botc-caption">Send this link privately to '+esc(p.name)+'. Copy a fresh link after their character or status changes.</p></div>':'';
     const tools=view.phase==='ended'?'':'<div class="botc-actions">'+(p.callOnly?'':btn('toSeat',ico('message')+' Message'))+(view.phase==='lobby'?btn('move','Move seat','',view.players.length<2)+btn('remove','Remove seat','botc-danger'):btn('life',p.alive?'Mark dead':'Revive','botc-danger',!!view.ballot))+'</div>';
-    open('assign',p.name,summary+label('True character','<input name="role" maxlength="80" value="'+esc(p.role)+'" placeholder="Character name">')+
+    open(returnToShare?'assignForShare':'assign',p.name,summary+label('True character','<input name="role" maxlength="80" value="'+esc(p.role)+'" placeholder="Character name">')+
       label('Character shown to player (optional)','<input name="shownRole" maxlength="80" value="'+esc(p.shownRole)+'" placeholder="Defaults to the true character">')+
       label('Storyteller notes','<textarea name="notes" maxlength="500" placeholder="Private reminders">'+esc(p.notes)+'</textarea>')+privateLink+tools,view.phase==='ended'?'':'Save character');
   }
@@ -319,28 +326,68 @@ export function startRoom(session) {
   }
   async function copy(text) {
     try {await navigator.clipboard.writeText(text); if(!active) return; close(); flash('Room link copied.');}
-    catch {open('copy','Invite friends',label('Copy this room link','<input readonly value="'+esc(text)+'" aria-label="Room invite link">')); get('dialog input')?.select();}
+    catch {open('copy','Invite friends to the live table',label('Live room invite link','<input readonly value="'+esc(text)+'">')); get('dialog input')?.select();}
   }
-  async function copyPrivateSeat() {
+  function refreshPrivateSeatLink() {
+    const p=person(selection);
+    const input=get('dialog[open] input[name="privateLink"]');
+    if(!input || !host() || !p?.callOnly) { close(); return false; }
+    const version=JSON.stringify([p.id,p.name,p.shownRole||p.role,p.alive,p.publicAlive,view.phase,view.day]);
+    if(version===shareVersion && input.value) return true;
+    try {
+      input.value=callSeatLink(view,p);
+      get('[data-share-status]').textContent='';
+      shareVersion=version;
+      return true;
+    } catch(e) {
+      input.value='';
+      get('.botc-form-error').textContent=e.message || 'This seat link could not be created.';
+      return false;
+    }
+  }
+  function shareSeat(id) {
+    const p=person(id);
+    if(!host() || !p?.callOnly) return;
+    selection=id; shareVersion=null;
+    const noCharacter=!p.shownRole && !p.role;
+    open('shareSeat','Share '+p.name+'’s private seat link',
+      '<p class="botc-muted">Send this link only to '+esc(p.name)+' in a private message. It opens a snapshot of their card. They nominate and vote on the call. Send a fresh link after character or status changes.</p>'+
+      (noCharacter?'<p class="botc-caption">This card has no character yet.</p>':'')+
+      label('Private seat link','<input name="privateLink" type="text" readonly spellcheck="false" autocomplete="off">')+
+      '<div class="botc-actions">'+btn('copySeatLink',ico('share')+' Copy private seat link','botc-primary')+
+      (noCharacter && view.phase!=='ended'?btn('assignForShare','Assign character'):'')+'</div>'+
+      '<p class="botc-caption" role="status" data-share-status></p>');
+    refreshPrivateSeatLink();
+  }
+  async function addCallSeat(name) {
+    if(!await send({type:'addCallSeat',name})) return;
+    const added=view.players.find(p=>p.callOnly && p.name===name);
+    if(added) shareSeat(added.id);
+  }
+  async function copyPrivateSeat(fromEditor=false) {
     const p=person(selection);
     if(!host() || !p?.callOnly) return;
-    const form=get('dialog[open] form');
-    if(!form) return;
-    if(form.elements.role.value.trim()!==(p.role || '') || form.elements.shownRole.value.trim()!==(p.shownRole || '')) {
-      get('.botc-form-error').textContent='Save the character, then reopen this seat to copy its updated private link.';
-      return;
+    if(fromEditor) {
+      const form=get('dialog[open] form');
+      if(!form) return;
+      if(form.elements.role.value.trim()!==(p.role || '') || form.elements.shownRole.value.trim()!==(p.shownRole || '')) {
+        get('.botc-form-error').textContent='Save the character, then reopen this seat to copy its updated private link.';
+        return;
+      }
+      shareSeat(p.id);
     }
-    let url;
-    try { url=callSeatLink(view,p); }
-    catch(e) { get('.botc-form-error').textContent=e.message || 'This seat link could not be created.'; return; }
+    if(!refreshPrivateSeatLink()) return;
+    const input=get('dialog[open] input[name="privateLink"]');
+    const status=get('[data-share-status]');
     try {
-      await navigator.clipboard.writeText(url);
-      if(!active) return;
-      close(); flash('Private seat link copied. Send it only to '+p.name+'.');
+      await navigator.clipboard.writeText(input.value);
+      if(!active || !input.isConnected) return;
+      if(fromEditor) {close(); flash('Private seat link copied. Send it only to '+p.name+'.');}
+      else status.textContent='Link copied. Send it only to '+p.name+'.';
     } catch {
-      if(!active) return;
-      open('privateSeat','Private seat link','<p class="botc-muted">Send this link only to '+esc(p.name)+'. Send a fresh link after their character or status changes.</p>'+label('Private seat link','<input readonly value="'+esc(url)+'">'));
-      const input=get('dialog input'); input.focus(); input.select();
+      if(!active || !input.isConnected) return;
+      input.focus(); input.select();
+      status.textContent='The link is selected. Use your browser’s Copy action, then send it privately to '+p.name+'.';
     }
   }
   function click(e) {
@@ -352,16 +399,22 @@ export function startRoom(session) {
     const act=el.dataset.act;
     switch(act) {
       case 'back': leave(); break;
-      case 'invite':
+      case 'invite': {
         if(view.callOnlyTable) break;
-        open('invite','Invite friends','<p class="botc-muted">Share this link in your group’s Discord channel. Friends can also enter the room code in the lobby.</p><div class="botc-invite-code">'+esc(view.code)+'</div>'+label('Room invite link','<input readonly value="'+esc(roomHref())+'">')+btn('copy',ico('share')+' Copy room link','botc-primary')); break;
+        const privateHelp=host()&&view.players.some(p=>p.callOnly)?'<p class="botc-caption">For individual character cards, open <strong>Controls → Private seat links</strong>. Send each card directly to its player.</p>':'';
+        open('invite','Invite friends to the live table','<p class="botc-muted">Share this link with friends who will join the table in their browsers. They can also enter the room code in the lobby.</p><div class="botc-invite-code">'+esc(view.code)+'</div>'+label('Live room invite link','<input readonly value="'+esc(roomHref())+'">')+btn('copy',ico('share')+' Copy live room link','botc-primary')+privateHelp);
+        break;
+      }
       case 'copy': copy(roomHref()); break;
       case 'settings':
         if(view.phase==='ended'){ open('settings','Table settings','<p class="botc-muted">This game has ended. Prepare another game to change table settings.</p>'); break; }
         open('discord','Table settings',label('Discord voice channel or invite','<input name="url" type="url" placeholder="https://discord.gg/…" maxlength="180" value="'+esc(view.discordUrl)+'">')+'<p class="botc-caption">Use a Discord server invite or a link to a voice channel. The table is saved in this browser. If you lose the connection, reopen Blood on the Clocktower here and return to your table.</p>'+btn('end','End game…','botc-danger'),'Save settings'); break;
       case 'addCallSeat':
         open('addCallSeat','Add a player on Discord',label('Player name','<input name="name" required maxlength="32" autocomplete="off" placeholder="Name at the table">')+'<p class="botc-caption">Use any group call. This player can see a private character card and tell you their nominations and votes on the call.</p>','Add player'); break;
-      case 'privateSeat': copyPrivateSeat(); break;
+      case 'sharePrivateSeat': shareSeat(el.dataset.id); break;
+      case 'privateSeat': copyPrivateSeat(true); break;
+      case 'copySeatLink': copyPrivateSeat(); break;
+      case 'assignForShare': seatDialog(selection,true); break;
       case 'seat': seatDialog(el.dataset.id); break;
       case 'layout': list=!list; render(); break;
       case 'grimoire': grimoire=!grimoire; render(); break;
@@ -403,14 +456,20 @@ export function startRoom(session) {
       case 'reset': open('reset','Prepare another game?', '<p class="botc-muted">Everyone keeps their seat. The new game starts with fresh characters, votes, private messages and history.</p>','Open new game'); break;
     }
   }
-  function submit(e) {
+  async function submit(e) {
     if(!e.target.closest('.botc-dialog')) return;
     e.preventDefault(); if(busy) return;
     const form=e.target, data=new FormData(form), val=k=>String(data.get(k)??'').trim();
     switch(modal) {
-      case 'addCallSeat': send({type:'addCallSeat',name:val('name')},'Player added. Select their seat to assign a character and copy its private link.'); break;
+      case 'addCallSeat': addCallSeat(val('name')); break;
       case 'discord': send({type:'discord',url:val('url')},'Table settings saved.'); break;
-      case 'assign': send({type:'assign',playerId:selection,role:val('role'),shownRole:val('shownRole'),notes:val('notes')},'Character saved.'); break;
+      case 'assign':
+      case 'assignForShare': {
+        const returnToShare=modal==='assignForShare';
+        const saved=await send({type:'assign',playerId:selection,role:val('role'),shownRole:val('shownRole'),notes:val('notes')},returnToShare?'':'Character saved.');
+        if(saved && returnToShare) shareSeat(selection);
+        break;
+      }
       case 'message': send({type:'message',...(host()?{playerId:val('playerId')}:{}),text:val('text')},'Private message delivered.'); break;
       case 'script': {
         let characters; try{characters=readCharacters(val('script'));}catch(err){get('.botc-form-error').textContent=err.message;return;}

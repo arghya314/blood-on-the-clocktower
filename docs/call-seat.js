@@ -1,6 +1,6 @@
 const fragmentName = 'seat';
 const phases = ['lobby', 'night', 'day', 'ended'];
-const snapshotError = 'This seat link is incomplete. Ask your Storyteller to copy a fresh private link.';
+const snapshotError = 'Copy the full link from the original message, including the part after #seat=. If it still will not open, ask your Storyteller for a fresh private link.';
 
 function validSeat(seat) {
   return seat && seat.v === 1 &&
@@ -27,7 +27,7 @@ export function callSeatLink(hostView, player, pageUrl = location.href) {
   if (!validSeat(snapshot)) throw new Error('Refresh the table before copying a private seat link.');
   const bytes = new TextEncoder().encode(JSON.stringify(snapshot));
   const encoded = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const url = new URL('./', pageUrl);
+  const url = new URL('./seat.html', pageUrl);
   url.hash = fragmentName + '=' + encoded;
   return url.href;
 }
@@ -55,17 +55,21 @@ function element(tag, text, className) {
 }
 
 export function renderCallSeat(hash) {
-  const stylesheet = document.createElement('link');
-  stylesheet.rel = 'stylesheet';
-  stylesheet.href = new URL('./call-seat.css', import.meta.url).href;
-  document.head.append(stylesheet);
+  if (!document.getElementById('call-seat-styles')) {
+    const stylesheet = document.createElement('link');
+    stylesheet.id = 'call-seat-styles';
+    stylesheet.rel = 'stylesheet';
+    stylesheet.href = new URL('./call-seat.css', import.meta.url).href;
+    document.head.append(stylesheet);
+  }
   document.title = 'Private seat · Blood on the Clocktower';
-  document.querySelector('.botc-header nav').hidden = true;
-  const lobby = document.getElementById('lobby');
+  const nav = document.querySelector('.botc-header nav');
+  if (nav) nav.hidden = true;
+  const root = document.getElementById('private-seat') || document.getElementById('lobby');
   const card = element('article', null, 'call-seat-card');
   card.append(element('p', 'Private seat', 'call-seat-label'));
-  lobby.replaceChildren(card);
-  lobby.className = 'call-seat-page';
+  root.replaceChildren(card);
+  root.className = 'call-seat-page';
   let seat;
   try { seat = readCallSeat(hash); }
   catch {
@@ -92,10 +96,12 @@ export function renderCallSeat(hash) {
     reveal.setAttribute('aria-expanded', String(show));
   }
   reveal.addEventListener('click', () => setRevealed(role.hidden));
-  document.addEventListener('visibilitychange', () => { if (document.hidden) setRevealed(false); });
+  const hideWhenAway = () => { if (document.hidden) setRevealed(false); };
+  document.addEventListener('visibilitychange', hideWhenAway);
   character.append(element('h2', 'Your character'), role, reveal);
   const stamp = new Date(seat.issued);
   const time = element('time', 'Shared ' + stamp.toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'}));
   time.dateTime = stamp.toISOString();
   card.append(character, element('p', 'This is a snapshot. Ask the Storyteller for a fresh link after a change. Nominate and vote on your group call.'), time);
+  return () => document.removeEventListener('visibilitychange', hideWhenAway);
 }
