@@ -1,0 +1,353 @@
+// Serialized rooms stay server-side. Build a fresh, explicit view for each authenticated seat.
+export class GameError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.name = 'GameError';
+    this.status = status;
+  }
+}
+
+function requireThat(condition, message, status) {
+  if (!condition) throw new GameError(message, status);
+}
+
+function field(value, label, max, { optional = false, multiline = false } = {}) {
+  if (optional && value == null) return '';
+  requireThat(typeof value === 'string', `Enter ${label}.`);
+  const text = value.trim().normalize('NFC');
+  requireThat(optional || text.length > 0, `Enter ${label}.`);
+  requireThat(text.length <= max, `Keep ${label} under ${max + 1} characters.`);
+  const controls = multiline ? /[\u0000-\u0008\u000b-\u001f\u007f]/u : /[\u0000-\u001f\u007f]/u;
+  requireThat(!controls.test(text), `Remove special control characters from ${label}.`);
+  return text;
+}
+
+function discordLink(value) {
+  const input = field(value, 'a Discord link', 180, { optional: true });
+  if (!input) return '';
+  let parsed;
+  try { parsed = new URL(input); } catch { /* Handled by validation below. */ }
+  const invite = parsed && (
+    (parsed.hostname === 'discord.gg' && /^\/[\w-]+\/?$/.test(parsed.pathname)) ||
+    (['discord.com', 'www.discord.com'].includes(parsed.hostname) &&
+      (/^\/invite\/[\w-]+\/?$/.test(parsed.pathname) || /^\/channels\/\d+\/\d+\/?$/.test(parsed.pathname)))
+  );
+  requireThat(invite && parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.port,
+    'Enter a Discord HTTPS invite or channel link.');
+  return parsed.origin + parsed.pathname;
+}
+
+function newToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+function getSeat(room, id) {
+  const seat = room.players.find(player => player.id === id);
+  requireThat(seat, 'That seat is no longer at this table.', 404);
+  return seat;
+}
+
+function authenticate(room, token) {
+  requireThat(typeof token === 'string' && token.length === 64, 'Rejoin the table to continue.', 401);
+  const seat = room.host.token === token ? room.host : room.players.find(player => player.token === token);
+  requireThat(seat, 'This session is no longer at the table.', 401);
+  return seat;
+}
+
+function record(room, text) {
+  room.log.push({ id: ++room.sequence, at: Date.now(), phase: room.phase, day: room.day, text });
+  if (room.log.length > 180) room.log.shift();
+}
+
+function freshPlayer(id, name, token) {
+  return { id, name, token, alive: true, ghostVote: true, hasNominated: false, nominated: false,
+    role: '', shownRole: '', notes: '' };
+}
+
+export function createRoom({ code, name, title, discordUrl } = {}) {
+  const roomCode = field(code, 'a room code', 32);
+  const host = { id: 'host', name: field(name, 'your name', 32), token: newToken() };
+  const room = { code: roomCode, title: field(title || 'Town Square', 'a table name', 64), host,
+    discordUrl: discordLink(discordUrl), script: [], phase: 'lobby', day: 0, players: [], ballot: null,
+    blockId: null, highVotes: 0, sequence: 0, log: [], messages: [], outcome: '' };
+  record(room, `${host.name} opened the table.`);
+  return { room, token: host.token };
+}
+
+export function joinRoom(room, { name } = {}) {
+  requireThat(room.phase === 'lobby', 'This game has started. Existing players can return using their original browser.', 409);
+  requireThat(room.players.length < 25, 'This table already has 25 players.', 409);
+  const displayName = field(name, 'your name', 32);
+  const nameKey = displayName.toLowerCase();
+  requireThat(![room.host, ...room.players].some(seat => seat.name.toLowerCase() === nameKey),
+    'That name is taken. Use another name.', 409);
+  const token = newToken();
+  room.players.push(freshPlayer(crypto.randomUUID(), displayName, token));
+  record(room, `${displayName} took a seat.`);
+  return { token };
+}
+
+export function getView(room, token) {
+  const me = authenticate(room, token);
+  const isHost = room.host === me;
+  const players = room.players.map(seat => {
+    const { id, name, alive, ghostVote, hasNominated, nominated } = seat;
+    const visible = { id, name, alive, ghostVote, hasNominated, nominated };
+    if (!isHost && room.phase === 'night' && room.nightVitals?.[id]) {
+      Object.assign(visible, room.nightVitals[id]);
+    }
+    if (isHost) Object.assign(visible, { role: seat.role, shownRole: seat.shownRole, notes: seat.notes });
+    return visible;
+  });
+  const ballot = room.ballot && {
+    id: room.ballot.id, nominatorId: room.ballot.nominatorId, nomineeId: room.ballot.nomineeId, threshold: room.ballot.threshold,
+    yesIds: [...room.ballot.yesIds], myVote: room.ballot.yesIds.includes(me.id),
+    order: [...room.ballot.order], lockedIds: room.ballot.order.slice(0, room.ballot.locked),
+    currentId: room.ballot.order[room.ballot.locked] ?? null
+  };
+  return {
+    code: room.code, title: room.title, hostName: room.host.name, discordUrl: room.discordUrl, phase: room.phase,
+    day: room.day, me: { id: me.id, name: me.name, isHost, role: isHost ? '' : me.shownRole || me.role, notes: '' },
+    players, ballot, script: (room.script || []).map(character => ({ ...character })), blockId: room.blockId, highVotes: room.highVotes, outcome: room.outcome,
+    log: room.log.map(entry => ({ ...entry })),
+    messages: room.messages.filter(entry => isHost || entry.playerId === me.id).map(entry => ({ ...entry }))
+  };
+}
+
+function shuffled(items) {
+  const result = items.slice();
+  const sample = new Uint32Array(1);
+  for (let i = result.length - 1; i > 0; i--) {
+    const size = i + 1;
+    const limit = 2 ** 32 - (2 ** 32 % size);
+    do { crypto.getRandomValues(sample); } while (sample[0] >= limit);
+    const j = sample[0] % size;
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+function beginNight(room) {
+  room.day++;
+  room.phase = 'night';
+  room.nightVitals = Object.fromEntries(room.players.map(({ id, alive, ghostVote }) => [id, { alive, ghostVote }]));
+  clearVoting(room);
+  record(room, `Night ${room.day} began.`);
+}
+
+function clearVoting(room) {
+  room.blockId = null;
+  room.highVotes = 0;
+  room.ballot = null;
+  for (const player of room.players) {
+    player.nominated = false;
+    player.hasNominated = false;
+  }
+}
+
+function setLife(player, alive) {
+  if (player.alive !== alive) {
+    player.alive = alive;
+    player.ghostVote = true;
+  }
+}
+
+function closeBallot(room) {
+  const ballot = room.ballot;
+  requireThat(ballot, 'There is no open vote.', 409);
+  const nominee = getSeat(room, ballot.nomineeId);
+  const count = ballot.yesIds.length;
+  for (const id of ballot.yesIds) {
+    const voter = getSeat(room, id);
+    if (!voter.alive) voter.ghostVote = false;
+  }
+  let result = '';
+  if (count >= ballot.threshold && count > room.highVotes) {
+    room.highVotes = count;
+    room.blockId = nominee.id;
+    result = ` ${nominee.name} is up for execution.`;
+  } else if (count >= ballot.threshold && count === room.highVotes) {
+    room.blockId = null;
+    result = ' The high vote is tied. Nobody is up for execution.';
+  }
+  record(room, `${nominee.name} received ${count} of ${ballot.order.length} votes.${result}`);
+  room.ballot = null;
+}
+
+function addMessage(room, actor, action, isHost) {
+  const recipient = isHost ? getSeat(room, action.playerId) : actor;
+  const text = field(action.text, 'your message', 400, { multiline: true });
+  const thread = room.messages.filter(entry => entry.playerId === recipient.id);
+  if (thread.length >= 32) room.messages.splice(room.messages.indexOf(thread[0]), 1);
+  room.messages.push({ id: crypto.randomUUID(), at: Date.now(), playerId: recipient.id, from: isHost ? 'host' : 'player', text });
+}
+
+const playerActions = new Set(['message', 'nominate', 'vote']);
+
+export function applyAction(room, token, action) {
+  const actor = authenticate(room, token);
+  requireThat(action && typeof action === 'object' && typeof action.type === 'string', 'Choose a table action.');
+  const isHost = actor === room.host;
+  requireThat(isHost || playerActions.has(action.type), 'Only the Storyteller can do that.', 403);
+  requireThat(room.phase !== 'ended' || action.type === 'reset', 'This game has ended.', 409);
+
+  if (action.ballotId != null && ['vote', 'advanceVote', 'closeBallot'].includes(action.type)) {
+    requireThat(room.ballot?.id === action.ballotId, 'That vote has already closed.', 409);
+  }
+  if (action.type === 'advanceVote' && action.currentId != null) {
+    requireThat(room.ballot?.order[room.ballot.locked] === action.currentId, 'That hand has already been counted.', 409);
+  }
+
+  switch (action.type) {
+    case 'message':
+      addMessage(room, actor, action, isHost);
+      break;
+    case 'discord':
+      room.discordUrl = discordLink(action.url);
+      break;
+    case 'script': {
+      requireThat(room.phase === 'lobby', 'Edit the public script before the first night.', 409);
+      requireThat(Array.isArray(action.characters) && action.characters.length <= 80,
+        'Add up to 80 characters to the public script.');
+      const names = new Set();
+      const characters = action.characters.map(character => {
+        const name = field(character?.name, 'a character name', 80);
+        const ability = field(character?.ability, 'the ability text', 500, { optional: true, multiline: true });
+        const key = name.toLowerCase();
+        requireThat(!names.has(key), 'Give each character in the public script a unique name.');
+        names.add(key);
+        return { name, ability };
+      });
+      room.script = characters;
+      break;
+    }
+    case 'assign': {
+      const player = getSeat(room, action.playerId);
+      const role = field(action.role, 'a character name', 80, { optional: true });
+      const shownRole = field(action.shownRole, 'a displayed character', 80, { optional: true });
+      const notes = field(action.notes, 'your notes', 500, { optional: true, multiline: true });
+      Object.assign(player, { role, shownRole, notes });
+      break;
+    }
+    case 'deal': {
+      requireThat(room.phase === 'lobby', 'Deal a new set of characters before the first night.', 409);
+      requireThat(room.players.length > 0 && Array.isArray(action.roles) && action.roles.length === room.players.length,
+        'Enter one character per seated player.');
+      const roles = shuffled(action.roles.map(value => field(value, 'a character name', 80)));
+      room.players.forEach((player, index) => Object.assign(player, { role: roles[index], shownRole: '', notes: '' }));
+      break;
+    }
+    case 'remove': {
+      requireThat(room.phase === 'lobby', 'Seats can be removed while the lobby is open.', 409);
+      const player = getSeat(room, action.playerId);
+      room.players = room.players.filter(seat => seat !== player);
+      room.messages = room.messages.filter(entry => entry.playerId !== player.id);
+      record(room, `${player.name} left the table.`);
+      break;
+    }
+    case 'reorder': {
+      requireThat(room.phase === 'lobby', 'Set the seats before the first night.', 409);
+      requireThat(Array.isArray(action.order) && action.order.length === room.players.length &&
+        new Set(action.order).size === room.players.length, 'Include each seated player exactly once.');
+      room.players = action.order.map(id => getSeat(room, id));
+      break;
+    }
+    case 'life': {
+      requireThat(!room.ballot, 'Finish the open vote before changing a seat’s life state.', 409);
+      requireThat(typeof action.alive === 'boolean', 'Choose a life state.');
+      const player = getSeat(room, action.playerId);
+      if (player.alive !== action.alive) {
+        setLife(player, action.alive);
+        if (room.phase !== 'night') record(room, `${player.name} is now ${player.alive ? 'alive' : 'dead'}.`);
+      }
+      break;
+    }
+    case 'phase': {
+      if (action.phase === 'night') {
+        requireThat(room.phase === 'lobby' || room.phase === 'day', 'Night has already begun.', 409);
+        requireThat(room.players.length > 0, 'Seat at least one player before the first night.', 409);
+        requireThat(!room.ballot && !room.blockId, 'Finish the vote and resolve the execution before night.', 409);
+        beginNight(room);
+      } else {
+        requireThat(action.phase === 'day' && room.phase === 'night', 'Begin the night before opening the day.', 409);
+        room.phase = 'day';
+        record(room, `Day ${room.day} began.`);
+        for (const seat of room.players) {
+          if (room.nightVitals?.[seat.id]?.alive !== seat.alive) {
+            record(room, `${seat.name} is now ${seat.alive ? 'alive' : 'dead'}.`);
+          }
+        }
+        delete room.nightVitals;
+      }
+      break;
+    }
+    case 'nominate': {
+      requireThat(room.phase === 'day' && !room.ballot, 'Nominations open during the day after the previous vote.', 409);
+      const nominator = isHost ? getSeat(room, action.nominatorId) : actor;
+      const nominee = getSeat(room, action.playerId);
+      requireThat(nominator.alive && !nominator.hasNominated, 'That player cannot nominate again today.', 409);
+      requireThat(!nominee.nominated, 'That seat has already been nominated today.', 409);
+      const seatAfterNominee = room.players.indexOf(nominee) + 1;
+      const order = [...room.players.slice(seatAfterNominee), ...room.players.slice(0, seatAfterNominee)];
+      room.ballot = { id: crypto.randomUUID(), nominatorId: nominator.id, nomineeId: nominee.id,
+        threshold: Math.ceil(room.players.filter(player => player.alive).length / 2),
+        yesIds: [], order: order.map(player => player.id), locked: 0 };
+      nominator.hasNominated = true;
+      nominee.nominated = true;
+      record(room, `${nominator.name} nominated ${nominee.name}.`);
+      break;
+    }
+    case 'vote': {
+      requireThat(!isHost, 'Only seated players vote.', 403);
+      requireThat(room.ballot, 'There is no open vote.', 409);
+      requireThat(typeof action.yes === 'boolean', 'Choose whether to raise your hand.');
+      requireThat(actor.alive || actor.ghostVote, 'You have used your final vote.', 409);
+      requireThat(room.ballot.order.indexOf(actor.id) >= room.ballot.locked, 'Your hand has already been counted.', 409);
+      const yesIds = room.ballot.yesIds;
+      if (action.yes && !yesIds.includes(actor.id)) yesIds.push(actor.id);
+      if (!action.yes) room.ballot.yesIds = yesIds.filter(id => id !== actor.id);
+      break;
+    }
+    case 'advanceVote':
+      requireThat(room.ballot, 'There is no open vote.', 409);
+      room.ballot.locked++;
+      if (room.ballot.locked === room.ballot.order.length) closeBallot(room);
+      break;
+    case 'closeBallot':
+      closeBallot(room);
+      break;
+    case 'resolve': {
+      requireThat(room.phase === 'day' && !room.ballot, 'Finish the current vote before ending the day.', 409);
+      requireThat(typeof action.execute === 'boolean', 'Choose whether to execute.');
+      if (action.execute) {
+        requireThat(room.blockId, 'Nobody is up for execution.', 409);
+        const player = getSeat(room, room.blockId);
+        setLife(player, false);
+        record(room, `${player.name} was executed.`);
+      } else {
+        record(room, 'The day ended without an execution.');
+      }
+      beginNight(room);
+      break;
+    }
+    case 'end': {
+      const outcome = field(action.outcome, 'a game result', 120);
+      room.phase = 'ended';
+      delete room.nightVitals;
+      room.outcome = outcome;
+      room.ballot = null;
+      record(room, `Game ended. ${outcome}`);
+      break;
+    }
+    case 'reset':
+      requireThat(room.phase === 'ended', 'Finish this game before starting another.', 409);
+      room.players = room.players.map(player => freshPlayer(player.id, player.name, player.token));
+      Object.assign(room, { phase: 'lobby', day: 0, ballot: null, blockId: null, highVotes: 0,
+        outcome: '', log: [], messages: [] });
+      record(room, 'A new game opened at this table.');
+      break;
+    default:
+      throw new GameError('Unknown table action.');
+  }
+}
