@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRoom, getView, applyAction, joinRoom } from '../docs/game.mjs';
 import { callSeatLink, readCallSeat, isCallSeatHash, renderCallSeat } from '../docs/call-seat.js';
 
@@ -21,7 +22,7 @@ test('seat link uses a fragment and carries only the intended player-visible fie
   const other = host().players[1];
   act({type:'assign', playerId:other.id, role:'Other character'});
   const url = link();
-  assert.equal(url.origin+url.pathname, 'https://example.github.io/table/');
+  assert.equal(url.origin+url.pathname, 'https://example.github.io/table/seat.html');
   assert.equal(url.search, '');
   assert.ok(isCallSeatHash(url.hash));
   const encoded = new URLSearchParams(url.hash.slice(1)).get('seat');
@@ -57,6 +58,26 @@ test('damaged snapshot opens its recovery message without treating it as a live 
     assert.ok(isCallSeatHash(hash));
     assert.throws(() => readCallSeat(hash), /fresh private link/);
   }
+});
+
+test('private seat page stays on its recovery screen when a chat strips the fragment', () => {
+  const html = readFileSync(new URL('../docs/seat.html', import.meta.url), 'utf8');
+  assert.match(html, /id="private-seat"/);
+  assert.match(html, /Copy the entire private link/);
+  assert.match(html, /src="\.\/seat-page\.js"/);
+  assert.doesNotMatch(html, /lobby\.js|room\.js|peerjs/);
+  const missing = new URL(game().link());
+  missing.hash = '';
+  assert.equal(missing.pathname, '/table/seat.html');
+  assert.throws(() => readCallSeat(missing.hash), /full link/);
+});
+
+test('previous root-path private links still use the same fragment and character', () => {
+  const oldLink = new URL('./', page);
+  oldLink.hash = game().link().hash;
+  assert.equal(oldLink.pathname, '/table/');
+  assert.ok(isCallSeatHash(oldLink.hash));
+  assert.equal(readCallSeat(oldLink.hash).role, 'Displayed character');
 });
 
 test('the role is concealed when opened, on request, and on switching away', () => {
