@@ -249,7 +249,7 @@ export function createTableTransport(runtime = globalThis) {
       },relay);
       endpoint.on('connection', ch=>{
         host.channels.add(ch);
-        let proven = false, proving = false, seat = null, closed = false;
+        let proven = false, proving = false, seat = null, closed = false, lastPoll = null;
         const timer = setTimeout(()=>{ if (!seat) ch.close(); },30000);
         const cleanup = ()=>{
           if (closed) return;
@@ -275,7 +275,16 @@ export function createTableTransport(runtime = globalThis) {
             const data = host.run(msg.op,msg.body,msg.token,false,msg.joinKey);
             seat = msg.op==='join' ? data.token : msg.token;
             clearTimeout(timer);
-            ch.send({kind:'reply',id:msg.id,status:msg.op==='join'?201:200,body:data});
+            const reply={kind:'reply',id:msg.id,status:msg.op==='join'?201:200,body:data};
+            if (relay && msg.op==='get' && msg.cacheView===true) {
+              // Compare only this authenticated seat's visible information.
+              // A private event elsewhere does not invalidate its cached view.
+              const visible=JSON.stringify(data.view);
+              if (lastPoll?.visible!==visible) lastPoll={visible,tag:nonce()};
+              reply.viewTag=lastPoll.tag;
+              if (msg.viewTag===lastPoll.tag) reply.body=null;
+            }
+            ch.send(reply);
           } catch (error) {
             const e = publicError(error);
             if (ch.open && msg.kind==='rpc') ch.send({kind:'reply',id:msg.id,status:e.status,body:{error:e.error}});
@@ -397,6 +406,7 @@ export function createTableTransport(runtime = globalThis) {
     let peer,ch;
     const pending = new Map();
     const client = {dead:false};
+    let lastPoll=null;
     let rejectReady;
     function close(error = connectionError('session-interrupted')) {
       if (client.dead) return;
@@ -453,8 +463,17 @@ export function createTableTransport(runtime = globalThis) {
           if (msg.kind==='reply' && pending.has(msg.id)) {
             const p=pending.get(msg.id);
             pending.delete(msg.id);
-            if (!Number.isInteger(msg.status) || msg.status<200 || msg.status>599) p.reject(connectionError('session-interrupted'));
-            else p.resolve({status:msg.status,body:msg.body});
+            if (!Number.isInteger(msg.status) || msg.status<200 || msg.status>599) {
+              p.reject(connectionError('session-interrupted'));
+              return;
+            }
+            let body=msg.body;
+            if (p.cacheView && msg.status===200 && noncePattern.test(msg.viewTag||'')) {
+              if (body===null && p.previous?.tag===msg.viewTag) body=p.previous.body;
+              if (!body?.view) { p.reject(connectionError('session-interrupted')); return; }
+              lastPoll={tag:msg.viewTag,body};
+            }
+            p.resolve({status:msg.status,body});
           }
         });
       });
@@ -464,8 +483,11 @@ export function createTableTransport(runtime = globalThis) {
         if (client.dead || !ch.open) throw connectionError('session-interrupted');
         const id = nonce();
         const wait = new Promise((resolve,reject)=>{
-          pending.set(id,{resolve,reject});
-          try {ch.send({kind:'rpc',id,op,body,token,joinKey});}
+          const cacheView=relay && op==='get';
+          pending.set(id,{resolve,reject,cacheView,previous:cacheView?lastPoll:null});
+          const rpc={kind:'rpc',id,op,body,token,joinKey};
+          if (cacheView) {rpc.cacheView=true;rpc.viewTag=lastPoll?.tag;}
+          try {ch.send(rpc);}
           catch {close();}
         });
         return withTimeout(wait,14000,()=>connectionError('session-interrupted'),close).finally(()=>pending.delete(id));
