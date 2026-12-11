@@ -35,6 +35,14 @@ The launcher opens GitHub’s browser sign-in if needed, creates a public reposi
 
 GitHub Pages serves the app files. During play your Storyteller’s browser runs the table, and the other browsers connect over WebRTC. The app uses PeerJS Cloud for signaling. Free hosting and signaling depend on those services continuing to operate. A friend can join from a browser on another network when WebRTC can establish a connection. The optional group call shares media with the authenticated people who join that call. Use the private Storyteller messages for secret night information.
 
-If a friend cannot connect, first check that the Storyteller has the room open. Try another browser or switch between Wi-Fi and mobile data. Some networks block direct WebRTC connections. A group with its own TURN relay can enter its address and credentials in **Connection settings** before reconnecting. These settings stay in that browser tab. Discord can carry video and voice separately if the tabletop connection works but media is unreliable. [PeerJS connection FAQ](https://peerjs.com/client/faq)
+### If a player cannot join
+
+After updating the site, refresh the original Storyteller tab, resume that table if prompted, and use **Invite friends** to copy its link. The player opens the link and enters their own name. A second tab in the same browser can also join as a player. If the app reports that the browsers cannot connect directly, switching one device between Wi-Fi and mobile data can help.
+
+If the connection still fails, the Storyteller can choose **Add a player on Discord** while the table is gathering. Enter the player's name, assign or deal characters, select that player's seat, and choose **Copy private seat link**. Send the link privately to that player. It opens their character card on GitHub Pages, even when their browser cannot connect to yours. Anyone who receives the link can read that card. Send a fresh link after a character or status change. The player nominates and votes on your group call, and the Storyteller enters their choices. Connected players can keep using their live seats.
+
+For a whole group playing this way, select **Seat everyone by group call** when creating the table. The Storyteller can manage the game without a live connection to the other browsers. Use your existing Discord voice or video call, or another group call. The table and private cards require no additional account.
+
+For groups that already have their own TURN relay, **How to play → Connection settings** accepts its address and credentials for live connections. These settings stay in that browser tab. [PeerJS connection FAQ](https://peerjs.com/client/faq)
 
 The publication contains application code, the original lobby illustration and the vendored PeerJS client. Live character assignments and players’ seat credentials are created in the browsers during play. The game room link is the one to send to your friends.
