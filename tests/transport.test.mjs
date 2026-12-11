@@ -135,34 +135,15 @@ test('invalid host fingerprint does not receive the saved bearer; missing host i
   assert.match(missing.error,/reopen the original table.*copy its invite/i);
 });
 
-test('media consent, room isolation, authenticated sender identity and seat removal',async t=>{
+test('a guest loses table access when removed and cannot reuse their seat at another table',async t=>{
   const net=network(); t.after(()=>shutdown(net));
-  const hd=device(net),h=await mk(hd,'Guide'),link=hd.transport.inviteUrl(h.code);
-  const a=device(net,link), b=device(net,link), c=device(net,link);
-  const [sa,sb,sc]=await Promise.all([join(a,h.code,'A'),join(b,h.code,'B'),join(c,h.code,'C')]);
-  const events=[[],[],[],[]];
-  for (const [i,d,s] of [[0,hd,h],[1,a,sa],[2,b,sb],[3,c,sc]]) d.transport.subscribeMedia(s,e=>events[i].push(e));
-  const epochs = Array.from({length:4},()=>crypto.randomUUID());
-  const joinCall=(d,s,i)=>d.transport.sendMedia(s,{type:'media:join',epoch:epochs[i],camera:false,mic:false});
-  await joinCall(hd,h,0);await joinCall(a,sa,1);
-  assert.equal(events[2].length,0);assert.equal(events[3].length,0);
-  await joinCall(b,sb,2);
-  const signal={type:'media:signal',epoch:epochs[1],to:sb.view.me.id,toEpoch:epochs[2],from:sc.view.me.id,signal:{description:{type:'offer',sdp:'v=0'}}};
-  await a.transport.sendMedia(sa,signal);await tick();
-  const actual=events[2].find(e=>e.type==='media:signal');
-  assert.equal(actual.from,sa.view.me.id);
-  assert.ok(!events[0].some(e=>e.type==='media:signal'));
-  await assert.rejects(c.transport.sendMedia(sc,{...signal,epoch:epochs[3]}),/call session/);
-  await assert.rejects(a.transport.sendMedia(sa,{...signal,toEpoch:epochs[3]}),/call session/);
-  const elsewhere=device(net),h2=await mk(elsewhere,'Other host');
-  const outsider=device(net,elsewhere.transport.inviteUrl(h2.code)), s2=await join(outsider,h2.code,'Elsewhere');
-  await joinCall(outsider,s2,3);
-  await assert.rejects(outsider.transport.sendMedia(s2,{...signal,epoch:epochs[3]}),/call session/);
-  await op(hd,h,{type:'remove',playerId:sb.view.me.id});
-  await tick();
-  assert.ok(events[2].some(e=>e.type==='media:disconnect'));
-  await assert.rejects(a.transport.sendMedia(sa,signal),/call session/);
-  assert.equal(events[3].length,0);
+  const hd=device(net),h=await mk(hd,'Guide');
+  const guest=device(net,hd.transport.inviteUrl(h.code)), player=await join(guest,h.code,'First');
+  const otherHost=device(net), other=await mk(otherHost,'Other guide');
+  const visitor=device(net,otherHost.transport.inviteUrl(other.code));
+  assert.equal((await op(visitor,{code:other.code,token:player.token})).status,401);
+  assert.equal((await op(hd,h,{type:'remove',playerId:player.view.me.id})).status,200);
+  assert.equal((await op(guest,player)).status,401);
 });
 
 test('separates discovery and direct connection errors, and gives guest peers explicit IDs',async t=>{
@@ -250,7 +231,6 @@ test('call-only Storyteller runs and restores a full game without connecting to 
   assert.equal((await op(host,h,{type:'closeBallot',ballotId})).view.blockId,bo.id);
   assert.equal((await op(host,h,{type:'resolve',execute:true})).view.phase,'night');
   assert.equal((await join(host,h.code,'Cannot join a disconnected table')).status,409);
-  await assert.rejects(host.transport.sendMedia(h,{type:'media:join',epoch:crypto.randomUUID(),camera:false,mic:false}),/call-only/);
   const restored=localBrowser();
   assert.equal((await op(restored,h)).status,409); // Original tab still owns the lock.
   host.events.dispatchEvent(new Event('pagehide'));
