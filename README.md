@@ -1,5 +1,7 @@
 # Blood on the Clocktower
 
+**[Play Blood on the Clocktower](https://arghya314.github.io/blood-on-the-clocktower/)**
+
 An unofficial browser tabletop for friends playing Blood on the Clocktower with a human Storyteller. Bring your own character names or script. The app deals private characters, seats players in clockwise order, passes private messages, and tracks days, nights, nominations and votes.
 
 ## Put it on GitHub Pages
