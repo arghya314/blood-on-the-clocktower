@@ -183,6 +183,32 @@ test('call-only seats have no login token, share join validation, and survive re
   assert.equal(room.players[1].token, null);
 });
 
+test('manual seat name conflicts explain how to join and never grant a role or a login token', () => {
+  const {room, token} = createRoom({code:'1AB234', name:'Host'});
+  const act = action => applyAction(room, token, action);
+  act({type:'addCallSeat', name:'Éva'});
+  const seat = room.players[0];
+  act({type:'assign', playerId:seat.id, role:'Secret role', notes:'Secret reminder'});
+  const previous = JSON.stringify(room);
+  assert.throws(() => joinRoom(room, {name:' E\u0301VA '}), {
+    status:409, message:/Discord seat.*remove that seat before the first night.*different name/
+  });
+  assert.equal(JSON.stringify(room), previous);
+  assert.equal(seat.token, null);
+  assert.throws(() => joinRoom(room, {name:'host'}), /That name is taken/);
+  const other = joinRoom(room, {name:'Guest'});
+  assert.equal(getView(room, other.token).code, '1AB234');
+  assert.equal(getView(room, other.token).me.role, '');
+  assert.throws(() => joinRoom(room, {name:'guest'}), /That name is taken/);
+
+  act({type:'remove', playerId:seat.id});
+  const joined = joinRoom(room, {name:'Éva'});
+  const me = getView(room, joined.token).me;
+  assert.notEqual(me.id, seat.id);
+  assert.equal(me.role, '');
+  assert.equal(me.notes, '');
+});
+
 test('only the host can record manual votes, under the live ballot, count and ghost-vote rules', () => {
   const { room, host, people: [a, b], act, start, view } = setup(['Ari','Bea']);
   host({ type: 'addCallSeat', name: 'Cy by phone' });

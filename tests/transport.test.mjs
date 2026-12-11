@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {createTableTransport} from '../docs/transport.js';
+import {createTableTransport,isRoomCode} from '../docs/transport.js';
 
 const base = 'https://example.github.io/blood-on-the-clocktower/';
 function storage() {
@@ -41,6 +41,7 @@ function network(options={}) {
       const target=peers.get(id);
       const a=new Channel(id),b=new Channel(this.id);
       a.other=b;b.other=a;
+      options.channels?.(a,b);
       if (options.connectFailure) {
         const type=options.connectFailure();
         if (type) { queueMicrotask(()=>this.emit('error',{type}));return a; }
@@ -245,4 +246,100 @@ test('call-only Storyteller runs and restores a full game without connecting to 
   assert.equal((await mk(restored,'Regular host')).status,503);
   assert.equal(peerAttempts,1);
   restored.events.dispatchEvent(new Event('pagehide'));
+});
+
+function dualNetwork(t) {
+  const directOptions={}, relayOptions={channels:(guest,host)=>{
+    // The adapter computes this from both ephemeral keys, routing endpoints
+    // and a per-connection nonce. This mock exercises the application binding.
+    const binding=crypto.randomUUID();
+    guest.binding=binding;
+    host.binding=relayOptions.mismatch ? crypto.randomUUID() : binding;
+  }};
+  const direct=network(directOptions), relay=network(relayOptions);
+  t.after(()=>{shutdown(direct);shutdown(relay);});
+  const browser=(url=base,disk=storage(),tab=storage(),extra={})=>device(direct,url,disk,tab,{RelayPeer:relay.Peer,...extra});
+  return {direct,relay,directOptions,relayOptions,browser};
+}
+
+test('six-character relay codes work by themselves, keep private views, and restore without PeerJS',async t=>{
+  const {directOptions,direct,relay,browser}=dualNetwork(t);
+  directOptions.signalFailure=true;
+  const hd=browser(),h=await call(hd.transport,'/api/rooms',{name:'Keeper',relayTable:true});
+  assert.equal(h.status,201); assert.equal(h.view.relayTable,true);
+  assert.match(h.code,/^1[A-HJ-NP-Z2-9]{5}$/);assert.equal(isRoomCode(h.code),true);
+  assert.equal(isRoomCode('1O0011'),false);
+  const shared=new URL(hd.transport.inviteUrl(h.code));
+  assert.equal(shared.searchParams.get('relay'),'1'); assert.ok(shared.hash.startsWith('#key='));
+  const a=browser(),b=browser(shared.href);
+  const [alice,bob]=await Promise.all([join(a,h.code,'Alice'),join(b,h.code,'Bob')]);
+  assert.equal(alice.status,201);assert.equal(bob.status,201);
+  const guestId=alice.view.me.id;
+  assert.equal((await op(hd,h,{type:'assign',playerId:guestId,role:'Hidden star',shownRole:'Lamp',notes:'concealed'})).status,200);
+  assert.equal((await op(a,alice)).view.me.role,'Lamp');
+  assert.equal((await op(a,alice)).view.me.role,'Lamp');
+  assert.ok(relay.packets.some(p=>p.payload.body===null && typeof p.payload.viewTag==='string'));
+  assert.equal((await op(hd,h,{type:'assign',playerId:guestId,role:'Hidden star',shownRole:'Rose'})).status,200);
+  assert.equal((await op(a,alice)).view.me.role,'Rose');
+  assert.doesNotMatch(JSON.stringify((await op(b,bob)).view),/Hidden star|Lamp|concealed/);
+  assert.equal((await op(b,bob,{type:'enableRelay'})).status,403);
+  const reloaded=browser(base,a.disk);
+  assert.equal((await op(reloaded,alice)).view.me.role,'Rose');
+  assert.ok(![...a.disk.data.keys()].some(k=>k.includes(alice.token)));
+  assert.equal(direct.peers.size,0);
+  assert.ok(relay.peers.size>=3);
+});
+
+test('relay authentication rejects a changed ECDH transcript before sending a join ticket or seat token',async t=>{
+  const {browser,relay,relayOptions}=dualNetwork(t);
+  const host=browser(),h=await call(host.transport,'/api/rooms',{name:'Keeper',relayTable:true});
+  const guest=browser(host.transport.inviteUrl(h.code)),p=await join(guest,h.code,'First');
+  relayOptions.mismatch=true;
+  relay.packets.length=0;
+  const restore=await op(browser(base,guest.disk),p);
+  assert.equal(restore.status,409);
+  const fresh=await join(browser(host.transport.inviteUrl(h.code)),h.code,'Second');
+  assert.equal(fresh.status,409);
+  assert.ok(!relay.packets.some(v=>v.payload.kind==='rpc'));
+  assert.ok(!JSON.stringify(relay.packets).includes(p.token));
+  assert.equal((await op(host,h)).view.players.length,1);
+});
+
+test('legacy table enables relay alongside direct connections and survives a relay outage on restart',async t=>{
+  const {browser,relayOptions}=dualNetwork(t);
+  const events=new EventTarget();
+  const hd=browser(base,storage(),storage(),{addEventListener:events.addEventListener.bind(events),removeEventListener:events.removeEventListener.bind(events)});
+  const h=await mk(hd,'Keeper'), initial=hd.transport.inviteUrl(h.code);
+  assert.ok(!h.code.startsWith('1'));
+  const a=browser(initial),first=await join(a,h.code,'Direct guest');
+  const prior=await op(hd,h,{type:'assign',playerId:first.view.me.id,role:'Scribe'});
+  assert.equal(prior.status,200);
+  const upgrade=await op(hd,h,{type:'enableRelay'});
+  assert.equal(upgrade.status,200);assert.equal(upgrade.view.relayTable,true);
+  const link=new URL(hd.transport.inviteUrl(h.code));
+  assert.equal(link.hash,new URL(initial).hash);
+  assert.equal((await op(a,first)).view.me.role,'Scribe');
+  const b=browser(link.href),second=await join(b,h.code,'Relay guest');
+  assert.equal(second.status,201);
+  const restoredSeat=await op(browser(base,b.disk),second);
+  assert.equal(restoredSeat.status,200);assert.equal(restoredSeat.view.me.name,'Relay guest');
+  events.dispatchEvent(new Event('pagehide'));await tick();
+  relayOptions.signalFailure=true;
+  const resumed=browser(base,hd.disk), state=await op(resumed,h);
+  assert.equal(state.status,200);assert.equal(state.view.players.length,2);
+  assert.equal((await join(browser(initial),h.code,'Another direct guest')).status,201);
+});
+
+test('call-only tables can enable live joins while retaining the manual seats',async t=>{
+  const {browser,directOptions}=dualNetwork(t);
+  directOptions.signalFailure=true;
+  const hd=browser(),h=await call(hd.transport,'/api/rooms',{name:'Guide',callOnlyTable:true});
+  const manual=await op(hd,h,{type:'addCallSeat',name:'On call'});
+  const upgraded=await op(hd,h,{type:'enableRelay'});
+  assert.equal(upgraded.status,200);assert.equal(upgraded.view.relayTable,true);
+  assert.ok(!upgraded.view.callOnlyTable);
+  assert.equal(upgraded.view.players[0].id,manual.view.players[0].id);
+  const guest=browser(hd.transport.inviteUrl(h.code));
+  assert.equal((await join(guest,h.code,'Joining live')).status,201);
+  assert.equal((await op(hd,h)).view.players.length,2);
 });
