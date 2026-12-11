@@ -238,3 +238,10 @@
 #room #room-call {min-width: 0; margin: 0 0 clamp(1.15rem,2vw,1.75rem)}
 #room .botc-call-fallback {padding: 1rem 1.25rem; border: 1px solid var(--line); border-radius: 11px; background: var(--panel)}
 #room .botc-call-fallback p {margin: .4rem 0 .8rem; color: var(--muted); line-height: 1.45}
+
+#room .botc-private-link {display:grid; gap:.45rem; padding:.75rem; background:#29222b; border:1px solid var(--soft-line); border-radius:7px}
+#room .botc-private-link .botc-btn {justify-self:start}
+#room .botc-call-hand {margin:.7rem 0; padding:.6rem .75rem .75rem; border:1px solid var(--line); border-radius:7px}
+#room .botc-call-hand legend {padding:0 .3rem; color:var(--muted); font-size:.92rem}
+#room .botc-call-hand > div {display:flex; flex-wrap:wrap; gap:.45rem}
+#room .botc-hand-option[aria-pressed="true"] {color:#271d16; background:var(--gold); border-color:var(--gold)}

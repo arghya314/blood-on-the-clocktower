@@ -1,4 +1,5 @@
 import { tableFetch, inviteUrl } from './transport.js';
+import { callSeatLink } from './call-seat.js';
 
 // The Storyteller's browser owns the room and sends each seat its own private view.
 const icons = {
@@ -47,6 +48,7 @@ export function startRoom(session) {
   const person = id => view.players.find(p=>p.id === id);
   const who = id => person(id)?.name || 'Unknown player';
   const host = () => !!view.me.isHost;
+  const messageRecipients = () => view.players.filter(p=>!p.callOnly);
   const roomHref = () => inviteUrl(view.code);
   function dispose() {
     active=false; epoch++; clearTimeout(timer); clearTimeout(toastTimer);
@@ -118,8 +120,8 @@ export function startRoom(session) {
   }
   function top() {
     return '<div class="botc-top">'+btn('back',ico('back',15)+' Lobby','botc-quiet')+
-      '<div class="botc-top-actions">'+(host()?btn('settings',ico('settings')+'<span>Table settings</span>','botc-quiet'):'')+btn('invite',ico('share')+' Invite friends','botc-gold')+'</div></div>'+
-      '<div class="botc-heading"><div><p class="botc-eyebrow">PRIVATE TABLE <span> / </span> '+esc(view.code)+'</p><h1>'+esc(view.title)+'</h1><p class="botc-sub">'+(host()?'You are the Storyteller. Keep this browser tab open to host.':'Hosted by '+esc(view.hostName)+'.')+'</p></div><span class="botc-pill">'+ico(phaseIcon(),15)+esc(phaseTitle())+'</span></div>'+
+      '<div class="botc-top-actions">'+(host()?btn('settings',ico('settings')+'<span>Table settings</span>','botc-quiet'):'')+(view.callOnlyTable?'':btn('invite',ico('share')+' Invite friends','botc-gold'))+'</div></div>'+
+      '<div class="botc-heading"><div><p class="botc-eyebrow">'+(view.callOnlyTable?'PLAYING OVER A CALL':'PRIVATE TABLE <span> / </span> '+esc(view.code))+'</p><h1>'+esc(view.title)+'</h1><p class="botc-sub">'+(view.callOnlyTable?'Add your players, then send each person their private seat link.':host()?'You are the Storyteller. Keep this browser tab open to host.':'Hosted by '+esc(view.hostName)+'.')+'</p></div><span class="botc-pill">'+ico(phaseIcon(),15)+esc(phaseTitle())+'</span></div>'+
       (lastError?'<div class="botc-callout botc-error" role="status">'+esc(lastError)+'</div>':'');
   }
   function seat(p,i,n) {
@@ -140,13 +142,21 @@ export function startRoom(session) {
       let u; try {u=new URL(view.discordUrl);} catch{}
       if(u?.protocol==='https:' && /(^|\.)(discord\.com|discord\.gg)$/.test(u.hostname)) voice='<a class="botc-btn botc-quiet" href="'+esc(u.href)+'" target="_blank" rel="noopener noreferrer">'+ico('voice')+' Open Discord</a>';
     } else if(host()) voice=btn('settings',ico('voice')+' Link Discord','botc-quiet');
-    const roster = '<div class="botc-roster">'+(count?view.players.map((p,i)=>'<button class="botc-roster-row" data-act="seat" data-id="'+esc(p.id)+'"><span class="botc-roster-no">'+String(i+1).padStart(2,'0')+'</span><span>'+esc(p.name)+(p.id===view.me.id?' <small>· You</small>':'')+(host()&&grimoire?'<span class="botc-roster-role">'+esc(p.role||'Unassigned')+'</span>':'')+'</span><small>'+(!p.alive?'Dead':p.id===view.blockId?'On the block':'Alive')+'</small></button>').join(''):'<p class="botc-muted">Seats will appear as friends join.</p>')+'</div>';
+    const roster = '<div class="botc-roster">'+(count?view.players.map((p,i)=>'<button class="botc-roster-row" data-act="seat" data-id="'+esc(p.id)+'"><span class="botc-roster-no">'+String(i+1).padStart(2,'0')+'</span><span>'+esc(p.name)+(p.id===view.me.id?' <small>· You</small>':'')+(host()&&grimoire?'<span class="botc-roster-role">'+esc(p.role||'Unassigned')+'</span>':'')+'</span><small>'+(!p.alive?'Dead':p.id===view.blockId?'On the block':'Alive')+'</small></button>').join(''):'<p class="botc-muted">'+(view.callOnlyTable?'Add players from your group call to seat them here.':'Seats will appear as friends join.')+'</p>')+'</div>';
     const shortHint=view.phase==='lobby'?'Waiting for the Storyteller':view.phase==='ended'?(view.outcome||'Session complete'):view.ballot?'Vote in progress':view.phase==='night'?'Town is asleep':view.blockId?who(view.blockId)+' is on the block':'Town is awake';
     const circle='<div class="botc-orbit'+(count>12?' botc-dense':'')+(count>18?' botc-crowded':'')+'"><div class="botc-ring" aria-hidden="true"></div><div class="botc-center"><span class="botc-phase-icon">'+ico(phaseIcon(),33)+'</span><strong>'+esc(phaseTitle())+'</strong><span>'+esc(shortHint)+'</span></div>'+Array.from({length:n},(_,i)=>seat(view.players[i],i,n)).join('')+'</div>';
     return '<section class="botc-board"><div class="botc-board-head"><div><p class="botc-eyebrow">SEATING</p><h2 class="botc-section-title">Town square</h2></div><div class="botc-board-actions">'+(host()?'<button class="botc-btn botc-quiet botc-roles-toggle" type="button" data-act="grimoire" aria-pressed="'+grimoire+'">'+ico('lock',15)+(grimoire?' Hide characters':' Show characters')+'</button>':'')+'<button class="botc-iconbtn" data-act="layout" title="'+(list?'Show seating circle':'Show seat list')+'" aria-label="'+(list?'Show seating circle':'Show seat list')+'">'+ico(list?'circle':'list')+'</button></div></div>'+(list?roster:circle)+'<div class="botc-board-foot"><span class="botc-meta">'+ico('people',17)+count+' seated'+(view.phase==='lobby'?'':' · '+alive+' alive')+'</span>'+voice+'</div></section>';
   }
   function panelHead(icon,title,hint='') {
     return '<div class="botc-pane-head"><span class="botc-pane-glyph">'+ico(icon,21)+'</span><div><h3>'+esc(title)+'</h3>'+(hint?'<p class="botc-muted">'+esc(hint)+'</p>':'')+'</div></div>';
+  }
+  function callHand(ballot) {
+    const p=person(ballot.currentId);
+    if(!host() || !p?.callOnly) return '';
+    if(!p.alive && !p.ghostVote) return '<p class="botc-caption">'+esc(p.name)+' has spent their dead vote. Count this hand as lowered.</p>';
+    const raised=ballot.yesIds.includes(p.id);
+    const button=(yes,text)=>'<button type="button" class="botc-btn botc-hand-option" data-act="callVote" data-id="'+esc(p.id)+'" data-yes="'+yes+'" data-key="'+yes+'" data-ballot="'+esc(ballot.id)+'" aria-pressed="'+(raised===yes)+'">'+text+'</button>';
+    return '<fieldset class="botc-call-hand"><legend>'+esc(p.name)+'’s hand on the call</legend><div>'+button(true,'Hand raised')+button(false,'Hand lowered')+'</div></fieldset>';
   }
   function ballotPanel() {
     const b=view.ballot;
@@ -155,7 +165,7 @@ export function startRoom(session) {
     return panelHead('hand','Vote on '+who(b.nomineeId),who(b.nominatorId)+' nominated.')+
       '<div class="botc-vote-count"><strong>'+b.yesIds.length+'</strong><span>hands raised<br>'+b.threshold+' needed</span></div>'+
       (b.currentId?'<p class="botc-caption">Next in clockwise order <strong>'+esc(who(b.currentId))+'</strong></p>':'<p class="botc-caption">All hands have been counted.</p>')+
-      '<div class="botc-stack">'+(host()?(b.currentId?btn('advanceVote','Count '+esc(who(b.currentId))+'’s hand','botc-primary'):'')+btn('closeBallot','Finish count',b.currentId?'':'botc-primary'):
+      callHand(b)+'<div class="botc-stack">'+(host()?(b.currentId?btn('advanceVote','Count '+esc(who(b.currentId))+'’s hand','botc-primary'):'')+btn('closeBallot','Finish count',b.currentId?'':'botc-primary'):
       btn('vote',ico('hand')+(b.myVote?' Lower my hand':' Raise my hand'),'botc-primary',!canVote)+(!canVote?'<p class="botc-muted">'+(b.lockedIds.includes(view.me.id)?'Your hand has been counted.':'Your dead vote has been spent.')+'</p>':self && !self.alive?'<p class="botc-muted">A counted raised hand spends your one dead vote.</p>':''))+'</div>';
   }
   function tablePanel() {
@@ -163,16 +173,16 @@ export function startRoom(session) {
     if(view.ballot) return ballotPanel();
     if(view.phase==='ended') return panelHead('flag','Game over')+'<p class="botc-outcome">'+esc(view.outcome)+'</p>'+(host()?btn('reset','Prepare another game','botc-primary'):'<p class="botc-muted">The Storyteller can start another game with the same seats.</p>');
     if(view.phase==='lobby') return (host()?panelHead('cards','Prepare the table','Gather your friends and deal characters privately.')+
-      '<div class="botc-stack">'+btn('deal',ico('cards')+' Deal characters','',!view.players.length)+btn('firstNight',ico('moon')+' Begin first night','botc-primary',!view.players.length)+'</div><p class="botc-caption">'+
-      (view.players.length?'Select any seat to edit its character or position.':'Invite a friend to take the first seat.')+'</p>':
+      '<div class="botc-stack">'+btn('addCallSeat',ico('voice')+' Add a player on Discord','',view.players.length>=25)+btn('deal',ico('cards')+' Deal characters','',!view.players.length)+btn('firstNight',ico('moon')+' Begin first night','botc-primary',!view.players.length)+'</div><p class="botc-caption">'+
+      (view.players.length?'Select any seat to edit its character or position.':view.callOnlyTable?'Add someone from your call to take the first seat.':'Invite a friend to take the first seat.')+'</p>':
       panelHead('bell','You’re seated','Your Storyteller will begin the first night when everyone is ready.'));
-    if(view.phase==='night') return (host()?panelHead('moon','Run the night','Use private messages to ask for choices and send information.')+
-      '<div class="botc-stack">'+btn('compose',ico('message')+' Send a private message','',!view.players.length)+btn('day',ico('sun')+' Wake the town','botc-primary')+'</div>':
+    if(view.phase==='night') return (host()?panelHead('moon','Run the night',view.players.some(p=>p.callOnly)?'Send private night prompts to call players by direct message.':'Use private messages to ask for choices and send information.')+
+      '<div class="botc-stack">'+(view.callOnlyTable?'':btn('compose',ico('message')+' Send a private message','',!messageRecipients().length))+btn('day',ico('sun')+' Wake the town','botc-primary')+'</div>':
       panelHead('moon','The town sleeps','Check your private messages for prompts from the Storyteller.')+
       btn('compose',ico('message')+' Message Storyteller'));
     const nominee=person(view.blockId);
     const nomPossible=view.players.some(p=>p.alive&&!p.hasNominated) && view.players.some(p=>!p.nominated);
-    return panelHead('sun','Day in town',nominee?nominee.name+' is on the block with '+view.highVotes+' votes.':view.highVotes?'The lead is tied at '+view.highVotes+' votes.':'The floor is open for nominations.')+
+    return panelHead('sun','Day in town',nominee?nominee.name+' is on the block with '+view.highVotes+(view.highVotes===1?' vote.':' votes.'):view.highVotes?'The lead is tied at '+view.highVotes+' votes.':'The floor is open for nominations.')+
       '<div class="botc-stack">'+(host()||me?.alive?btn('nominate',ico('hand')+' Open a nomination','',!nomPossible||(!host()&&me?.hasNominated)):'')+
       (host()?btn('resolve',ico('moon')+' Close the day','botc-primary'):'')+'</div>';
   }
@@ -187,7 +197,8 @@ export function startRoom(session) {
     const messages=view.messages;
     return panelHead('message','Private messages',host()?'Messages pass between you and each player.':'Only you and your Storyteller can read this thread.')+
       (messages.length?'<div class="botc-thread">'+messages.slice(-50).map(m=>'<div class="botc-bubble '+((host()&&m.from==='host')||(!host()&&m.from==='player')?'botc-mine':'')+'"><strong>'+esc(host()?(m.from==='host'?'To '+who(m.playerId):who(m.playerId)):(m.from==='host'?'Storyteller':'You'))+'</strong><p>'+esc(m.text)+'</p></div>').join('')+'</div>':'<p class="botc-caption">No messages yet.</p>')+
-      btn('compose',ico('message')+(host()?' Write message':' Message Storyteller'),'botc-primary',!view.players.length || view.phase==='ended');
+      btn('compose',ico('message')+(host()?' Write message':' Message Storyteller'),'botc-primary',!messageRecipients().length || view.phase==='ended')+
+      (host()&&view.players.some(p=>p.callOnly)?'<p class="botc-caption">Send private messages to call players through your group’s messaging app.</p>':'');
   }
   function scriptPane() {
     const script=view.script || [];
@@ -199,7 +210,7 @@ export function startRoom(session) {
     const incoming=view.messages.filter(m=>host()?m.from==='player':m.from==='host');
     const newCount=incoming.filter(m=>!seenMessages.has(m.id)).length;
     if(tab==='messages') seenMessages=new Set(incoming.map(m=>m.id));
-    const items=[['table',host()?'Controls':'My seat'],['messages','Messages'],['script','Script'],['history','History']];
+    const items=[['table',host()?'Controls':'My seat'],...(view.callOnlyTable?[]:[['messages','Messages']]),['script','Script'],['history','History']];
     const tabs=items.map(([k,t])=>'<button type="button" data-act="tab" data-key="'+k+'" class="botc-tab '+(tab===k?'is-on':'')+'" aria-pressed="'+(tab===k)+'">'+t+(k==='messages'&&newCount&&tab!=='messages'?' <span class="botc-counter">'+newCount+'</span>':'')+'</button>').join('');
     const pane=tab==='messages'?messagesPane():tab==='script'?scriptPane():tab==='history'?panelHead('book','Table history')+'<ol class="botc-log">'+view.log.slice().reverse().map(e=>'<li>'+esc(e.text)+'</li>').join('')+'</ol>':tablePanel()+roleCard();
     return '<aside class="botc-console"><div class="botc-board-head"><div><p class="botc-eyebrow">'+(host()?'STORYTELLER':'PLAYER')+'</p><h2 class="botc-section-title">'+(host()?'Storyteller’s desk':'Your desk')+'</h2></div>'+ico(host()?'crown':'book',25)+'</div><nav class="botc-tabs" aria-label="Room tools">'+tabs+'</nav><div class="botc-pane">'+pane+'</div></aside>';
@@ -220,7 +231,9 @@ export function startRoom(session) {
     if(!active || !view) return;
     if(first) {
       root.innerHTML='<div class="botc-shell"><div class="botc-room-header"></div><section id="room-call" aria-label="Table call"></section><div class="botc-screen"></div><div class="botc-flash" role="status" hidden></div><dialog class="botc-dialog"></dialog></div>';
-      first=false; document.title=view.title+' · Blood on the Clocktower'; startVideo();
+      first=false; document.title=view.title+' · Blood on the Clocktower';
+      if(view.callOnlyTable) get('#room-call').hidden=true;
+      else startVideo();
     }
     const screen=get('.botc-screen'), header=get('.botc-room-header');
     const focused=(screen.contains(document.activeElement)||header.contains(document.activeElement))?document.activeElement:null;
@@ -250,16 +263,18 @@ export function startRoom(session) {
     const p=person(id); if(!p) return;
     selection=id; render();
     const n=view.players.indexOf(p);
-    const summary='<p class="botc-caption">Seat '+(n+1)+' · '+(p.alive?'Alive':p.ghostVote?'Dead · One vote remaining':'Dead · Final vote spent')+'</p>';
+    const summary='<p class="botc-caption">Seat '+(n+1)+(p.callOnly?' · Playing over a call':'')+' · '+(p.alive?'Alive':p.ghostVote?'Dead · One vote remaining':'Dead · Final vote spent')+'</p>';
     if(!host()) {open('seat',p.name,summary+(id===view.me.id?'<p>This is your seat.</p>':'')); return;}
-    const tools=view.phase==='ended'?'':'<div class="botc-actions">'+btn('toSeat',ico('message')+' Message')+(view.phase==='lobby'?btn('move','Move seat','',view.players.length<2)+btn('remove','Remove seat','botc-danger'):btn('life',p.alive?'Mark dead':'Revive','botc-danger',!!view.ballot))+'</div>';
+    const privateLink=p.callOnly?'<div class="botc-private-link">'+btn('privateSeat',ico('lock')+' Copy private seat link')+'<p class="botc-caption">Send this link privately to '+esc(p.name)+'. Copy a fresh link after their character or status changes.</p></div>':'';
+    const tools=view.phase==='ended'?'':'<div class="botc-actions">'+(p.callOnly?'':btn('toSeat',ico('message')+' Message'))+(view.phase==='lobby'?btn('move','Move seat','',view.players.length<2)+btn('remove','Remove seat','botc-danger'):btn('life',p.alive?'Mark dead':'Revive','botc-danger',!!view.ballot))+'</div>';
     open('assign',p.name,summary+label('True character','<input name="role" maxlength="80" value="'+esc(p.role)+'" placeholder="Character name">')+
       label('Character shown to player (optional)','<input name="shownRole" maxlength="80" value="'+esc(p.shownRole)+'" placeholder="Defaults to the true character">')+
-      label('Storyteller notes','<textarea name="notes" maxlength="500" placeholder="Private reminders">'+esc(p.notes)+'</textarea>')+tools,view.phase==='ended'?'':'Save character');
+      label('Storyteller notes','<textarea name="notes" maxlength="500" placeholder="Private reminders">'+esc(p.notes)+'</textarea>')+privateLink+tools,view.phase==='ended'?'':'Save character');
   }
   function compose(id='') {
-    if(!view.players.length) return;
-    open('message','Private message',(host()?label('Recipient','<select name="playerId">'+namesOptions(view.players,id)+'</select>'):'<p class="botc-muted">To your Storyteller, '+esc(view.hostName)+'.</p>')+label('Message','<textarea name="text" maxlength="400" rows="4" required placeholder="Write a private message…"></textarea>'),'Send message');
+    const reachable=messageRecipients();
+    if(!reachable.length) return;
+    open('message','Private message',(host()?label('Recipient','<select name="playerId">'+namesOptions(reachable,id)+'</select>'):'<p class="botc-muted">To your Storyteller, '+esc(view.hostName)+'.</p>')+label('Message','<textarea name="text" maxlength="400" rows="4" required placeholder="Write a private message…"></textarea>'),'Send message');
   }
   let rolePool=[];
   function readCharacters(text) {
@@ -321,6 +336,28 @@ export function startRoom(session) {
     try {await navigator.clipboard.writeText(text); if(!active) return; close(); flash('Room link copied.');}
     catch {open('copy','Invite friends',label('Copy this room link','<input readonly value="'+esc(text)+'" aria-label="Room invite link">')); get('dialog input')?.select();}
   }
+  async function copyPrivateSeat() {
+    const p=person(selection);
+    if(!host() || !p?.callOnly) return;
+    const form=get('dialog[open] form');
+    if(!form) return;
+    if(form.elements.role.value.trim()!==(p.role || '') || form.elements.shownRole.value.trim()!==(p.shownRole || '')) {
+      get('.botc-form-error').textContent='Save the character, then reopen this seat to copy its updated private link.';
+      return;
+    }
+    let url;
+    try { url=callSeatLink(view,p); }
+    catch(e) { get('.botc-form-error').textContent=e.message || 'This seat link could not be created.'; return; }
+    try {
+      await navigator.clipboard.writeText(url);
+      if(!active) return;
+      close(); flash('Private seat link copied. Send it only to '+p.name+'.');
+    } catch {
+      if(!active) return;
+      open('privateSeat','Private seat link','<p class="botc-muted">Send this link only to '+esc(p.name)+'. Send a fresh link after their character or status changes.</p>'+label('Private seat link','<input readonly value="'+esc(url)+'">'));
+      const input=get('dialog input'); input.focus(); input.select();
+    }
+  }
   function click(e) {
     if(e.target===get('.botc-dialog') && e.target.open) {
       const b=e.target.getBoundingClientRect(); if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom) close();
@@ -331,13 +368,17 @@ export function startRoom(session) {
     const act=el.dataset.act;
     switch(act) {
       case 'back': leave(); break;
-      case 'retryVideo': startVideo(); break;
+      case 'retryVideo': if(!view.callOnlyTable) startVideo(); break;
       case 'invite':
+        if(view.callOnlyTable) break;
         open('invite','Invite friends','<p class="botc-muted">Share this link in your group’s Discord channel. Friends can also enter the room code in the lobby.</p><div class="botc-invite-code">'+esc(view.code)+'</div>'+label('Room invite link','<input readonly value="'+esc(roomHref())+'">')+btn('copy',ico('share')+' Copy room link','botc-primary')); break;
       case 'copy': copy(roomHref()); break;
       case 'settings':
         if(view.phase==='ended'){ open('settings','Table settings','<p class="botc-muted">This game has ended. Prepare another game to change table settings.</p>'); break; }
         open('discord','Table settings',label('Discord voice channel or invite','<input name="url" type="url" placeholder="https://discord.gg/…" maxlength="300" value="'+esc(view.discordUrl)+'">')+'<p class="botc-caption">Players can open this voice channel from the town square. The table is saved in this browser. If you lose the connection, reopen Blood on the Clocktower here and return to your table.</p>'+btn('end','End game…','botc-danger'),'Save settings'); break;
+      case 'addCallSeat':
+        open('addCallSeat','Add a player on Discord',label('Player name','<input name="name" required maxlength="32" autocomplete="off" placeholder="Name at the table">')+'<p class="botc-caption">Use any group call. This player can see a private character card and tell you their nominations and votes on the call.</p>','Add player'); break;
+      case 'privateSeat': copyPrivateSeat(); break;
       case 'seat': seatDialog(el.dataset.id); break;
       case 'layout': list=!list; render(); break;
       case 'grimoire': grimoire=!grimoire; render(); break;
@@ -363,8 +404,13 @@ export function startRoom(session) {
         open('firstNight','Begin the first night?','<p class="botc-muted">This closes the seating circle to new players. '+view.players.filter(p=>!!p.role).length+' of '+view.players.length+' seats have a character assigned.</p>','Begin night'); break;
       case 'day': send({type:'phase',phase:'day'}); break;
       case 'vote': if(view.ballot) send({type:'vote',yes:!view.ballot.myVote,ballotId:view.ballot.id}); break;
+      case 'callVote':
+        if(view.ballot && el.dataset.id===view.ballot.currentId && el.dataset.ballot===String(view.ballot.id)) {
+          send({type:'callVote',playerId:el.dataset.id,yes:el.dataset.yes==='true',ballotId:view.ballot.id});
+        }
+        break;
       case 'advanceVote': if(view.ballot) send({type:'advanceVote',ballotId:view.ballot.id,currentId:view.ballot.currentId}); break;
-      case 'closeBallot': if(view.ballot) open('closeBallot','Finish counting?', '<input type="hidden" name="ballotId" value="'+esc(view.ballot.id)+'"><p class="botc-muted">Count all remaining hands as they are now and close this vote.</p>','Finish count'); break;
+      case 'closeBallot': if(view.ballot) open('closeBallot','Finish counting?', '<input type="hidden" name="ballotId" value="'+esc(view.ballot.id)+'"><p class="botc-muted">Count all remaining hands as they are now and close this vote.</p>'+(view.players.some(p=>p.callOnly&&!view.ballot.lockedIds.includes(p.id))?'<p class="botc-caption">Any call player whose raised hand you haven’t entered will count as a hand down.</p>':''),'Finish count'); break;
       case 'nominate': nomination(); break;
       case 'resolve': {
         const p=person(view.blockId);
@@ -379,6 +425,7 @@ export function startRoom(session) {
     e.preventDefault(); if(busy) return;
     const form=e.target, data=new FormData(form), val=k=>String(data.get(k)??'').trim();
     switch(modal) {
+      case 'addCallSeat': send({type:'addCallSeat',name:val('name')},'Player added. Select their seat to assign a character and copy its private link.'); break;
       case 'discord': send({type:'discord',url:val('url')},'Table settings saved.'); break;
       case 'assign': send({type:'assign',playerId:selection,role:val('role'),shownRole:val('shownRole'),notes:val('notes')},'Character saved.'); break;
       case 'message': send({type:'message',...(host()?{playerId:val('playerId')}:{}),text:val('text')},'Private message delivered.'); break;

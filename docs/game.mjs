@@ -1,4 +1,4 @@
-// Serialized rooms stay server-side. Build a fresh, explicit view for each authenticated seat.
+// Serialized rooms stay with the Storyteller. Build a fresh, explicit view for each authenticated seat.
 export class GameError extends Error {
   constructor(message, status = 400) {
     super(message);
@@ -60,8 +60,8 @@ function record(room, text) {
   if (room.log.length > 180) room.log.shift();
 }
 
-function freshPlayer(id, name, token) {
-  return { id, name, token, alive: true, ghostVote: true, hasNominated: false, nominated: false,
+function freshPlayer(id, name, token, callOnly = false) {
+  return { id, name, token, callOnly, alive: true, ghostVote: true, hasNominated: false, nominated: false,
     role: '', shownRole: '', notes: '' };
 }
 
@@ -75,17 +75,21 @@ export function createRoom({ code, name, title, discordUrl } = {}) {
   return { room, token: host.token };
 }
 
-export function joinRoom(room, { name } = {}) {
+function addSeat(room, name, callOnly) {
   requireThat(room.phase === 'lobby', 'This game has started. Existing players can return using their original browser.', 409);
   requireThat(room.players.length < 25, 'This table already has 25 players.', 409);
   const displayName = field(name, 'your name', 32);
   const nameKey = displayName.toLowerCase();
   requireThat(![room.host, ...room.players].some(seat => seat.name.toLowerCase() === nameKey),
     'That name is taken. Use another name.', 409);
-  const token = newToken();
-  room.players.push(freshPlayer(crypto.randomUUID(), displayName, token));
+  const player = freshPlayer(crypto.randomUUID(), displayName, callOnly ? null : newToken(), callOnly);
+  room.players.push(player);
   record(room, `${displayName} took a seat.`);
-  return { token };
+  return player;
+}
+
+export function joinRoom(room, { name } = {}) {
+  return { token: addSeat(room, name, false).token };
 }
 
 export function getView(room, token) {
@@ -97,7 +101,10 @@ export function getView(room, token) {
     if (!isHost && room.phase === 'night' && room.nightVitals?.[id]) {
       Object.assign(visible, room.nightVitals[id]);
     }
-    if (isHost) Object.assign(visible, { role: seat.role, shownRole: seat.shownRole, notes: seat.notes });
+    if (isHost) Object.assign(visible, {
+      role: seat.role, shownRole: seat.shownRole, notes: seat.notes, callOnly: seat.callOnly === true,
+      publicAlive: room.phase === 'night' ? room.nightVitals?.[id]?.alive ?? alive : alive
+    });
     return visible;
   });
   const ballot = room.ballot && {
@@ -153,6 +160,16 @@ function setLife(player, alive) {
   }
 }
 
+function setHand(room, voter, yes) {
+  requireThat(room.ballot, 'There is no open vote.', 409);
+  requireThat(typeof yes === 'boolean', 'Choose whether to raise your hand.');
+  requireThat(voter.alive || voter.ghostVote, 'This seat has used its final vote.', 409);
+  requireThat(room.ballot.order.indexOf(voter.id) >= room.ballot.locked, 'This hand has already been counted.', 409);
+  const yesIds = room.ballot.yesIds;
+  if (yes && !yesIds.includes(voter.id)) yesIds.push(voter.id);
+  if (!yes) room.ballot.yesIds = yesIds.filter(id => id !== voter.id);
+}
+
 function closeBallot(room) {
   const ballot = room.ballot;
   requireThat(ballot, 'There is no open vote.', 409);
@@ -200,6 +217,9 @@ export function applyAction(room, token, action) {
   }
 
   switch (action.type) {
+    case 'addCallSeat':
+      addSeat(room, action.name, true);
+      break;
     case 'message':
       addMessage(room, actor, action, isHost);
       break;
@@ -298,15 +318,15 @@ export function applyAction(room, token, action) {
       record(room, `${nominator.name} nominated ${nominee.name}.`);
       break;
     }
-    case 'vote': {
+    case 'vote':
       requireThat(!isHost, 'Only seated players vote.', 403);
-      requireThat(room.ballot, 'There is no open vote.', 409);
-      requireThat(typeof action.yes === 'boolean', 'Choose whether to raise your hand.');
-      requireThat(actor.alive || actor.ghostVote, 'You have used your final vote.', 409);
-      requireThat(room.ballot.order.indexOf(actor.id) >= room.ballot.locked, 'Your hand has already been counted.', 409);
-      const yesIds = room.ballot.yesIds;
-      if (action.yes && !yesIds.includes(actor.id)) yesIds.push(actor.id);
-      if (!action.yes) room.ballot.yesIds = yesIds.filter(id => id !== actor.id);
+      setHand(room, actor, action.yes);
+      break;
+    case 'callVote': {
+      requireThat(room.ballot && room.ballot.id === action.ballotId, 'That vote is no longer open.', 409);
+      const voter = getSeat(room, action.playerId);
+      requireThat(voter.callOnly === true, 'Connected players control their own hands.', 403);
+      setHand(room, voter, action.yes);
       break;
     }
     case 'advanceVote':
@@ -342,7 +362,7 @@ export function applyAction(room, token, action) {
     }
     case 'reset':
       requireThat(room.phase === 'ended', 'Finish this game before starting another.', 409);
-      room.players = room.players.map(player => freshPlayer(player.id, player.name, player.token));
+      room.players = room.players.map(player => freshPlayer(player.id, player.name, player.token, player.callOnly === true));
       Object.assign(room, { phase: 'lobby', day: 0, ballot: null, blockId: null, highVotes: 0,
         outcome: '', log: [], messages: [] });
       record(room, 'A new game opened at this table.');

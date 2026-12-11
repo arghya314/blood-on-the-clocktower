@@ -146,3 +146,13 @@ body { margin: 0; background: var(--botc-ink); color: var(--botc-paper); font-fa
 @media(max-width:650px) {
   .botc-hero h1 { font-size:clamp(3.2rem,11.9vw,4.8rem) }
 }
+
+.botc-resume {flex-wrap:wrap}
+#botc-saved-seat {max-width:100%; min-width:0; padding:.45rem .6rem; border:1px solid #65545d; border-radius:5px; color:var(--botc-ink,#f2e7d6); background:#2c252d; font:inherit}
+.botc-invite-seats {margin-top:1rem; padding-top:.9rem; border-top:1px solid #51414b}
+.botc-invite-seats p {margin:0}
+.botc-invite-seats button {margin-right:1.1rem}
+
+.botc-lobby-dialog .botc-call-option { grid-template-columns:auto 1fr; align-items:start; gap:.7rem; padding:.6rem 0 }
+.botc-lobby-dialog .botc-call-option input { width:1.1rem; height:1.1rem; min-height:0; margin:.22rem 0 0; accent-color:var(--botc-gold) }
+.botc-call-option small { display:block; margin-top:.18rem; color:var(--botc-muted); font-size:.88rem }

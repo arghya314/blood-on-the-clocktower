@@ -7,7 +7,18 @@ const tokenPattern = /^[a-f0-9]{64}$/;
 const noncePattern = /^[a-zA-Z0-9_-]{16,96}$/;
 const encoder = new TextEncoder();
 const PROTOCOL = 'blood-on-the-clocktower-v1';
-const OFFLINE = 'The Storyteller is unreachable. Keep their table tab open. If both browsers are online, check signaling or configure TURN under connection settings.';
+const connectionMessages = {
+  'host-offline': 'The connection service could not find this table. Ask the Storyteller to reopen the original table, keep its tab open, and copy its invite again.',
+  'signaling-offline': 'This browser could not reach the PeerJS connection service. Check your internet connection, then try again. Switching Wi-Fi or using a personal hotspot may help.',
+  'direct-connection': 'The browsers could not open a direct connection. Try switching one device between Wi-Fi and mobile data, or use a personal hotspot. For a restricted network, use a TURN relay in Connection settings, or ask the Storyteller to select “Add a player on Discord” and take your seat over the call.',
+  'host-unresponsive': 'The connection opened, but the Storyteller’s tab did not answer. Ask them to bring the original table back to the foreground and try again.',
+  'session-interrupted': 'The table connection was interrupted. Bring the Storyteller’s tab to the foreground and reconnect. Check the table before repeating your last action.'
+};
+function connectionError(reason) {
+  const error = new TableError(503,connectionMessages[reason]);
+  error.reason = reason;
+  return error;
+}
 class TableError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
@@ -34,7 +45,10 @@ const signature = {name:'ECDSA',hash:'SHA-256'};
 function withTimeout(promise, ms, message, cleanup) {
   let timer;
   const timeout = new Promise((_,reject)=>{
-    timer = setTimeout(()=>{ reject(new TableError(503,message)); cleanup?.(); },ms);
+    timer = setTimeout(()=>{
+      const error = typeof message === 'function' ? message() : new TableError(503,message);
+      reject(error); cleanup?.(error);
+    },ms);
   });
   return Promise.race([promise,timeout]).finally(()=>clearTimeout(timer));
 }
@@ -72,7 +86,19 @@ export function createTableTransport(runtime = globalThis) {
   const invitedCode = (here.searchParams.get('room') || '').toUpperCase();
   const invitedKey = new URLSearchParams(here.hash.slice(1)).get('key');
   const memories = new Map(), hosts = new Map(), guests = new Map();
-  const starting = new Map(), listeners = new Map(), cooldowns = new Map();
+  const starting = new Map(), listeners = new Map(), cooldowns = new Map(), joinTickets = new Map();
+  const reloaded = runtime.performance?.getEntriesByType?.('navigation')?.[0]?.type === 'reload';
+  if (!reloaded) {
+    // A new or duplicated tab can inherit its opener's sessionStorage.
+    // Drop copied pending-admission capabilities before this tab can be reloaded.
+    try {
+      const tabStorage = runtime.sessionStorage;
+      for (let i=(tabStorage?.length || 0)-1; i>=0; i--) {
+        const key=tabStorage.key(i);
+        if (key?.startsWith(ns+'pending-join:')) tabStorage.removeItem(key);
+      }
+    } catch {}
+  }
   let namespaceDigest;
   function saved(key) {
     try { return runtime.localStorage?.getItem(ns+key) ?? memories.get(key); }
@@ -96,6 +122,7 @@ export function createTableTransport(runtime = globalThis) {
     return 'botc1-'+(await namespaceDigest).slice(0,16)+'-'+c;
   };
   function inviteUrl(c) {
+    if ((hosts.get(c)?.record || savedHost(c))?.callOnlyTable) return '';
     const link = new URL(base);
     link.searchParams.set('room',c);
     const pin = saved('pin:'+c) || (c===invitedCode && invitedKey);
@@ -129,10 +156,10 @@ export function createTableTransport(runtime = globalThis) {
       peer.on('open',()=>resolve(peer));
       peer.on('error',error=>{
         if (error?.type === 'unavailable-id') reject(new TableError(409,'This room address is already in use.'));
-        else reject(new TableError(503,'The public signaling service is unavailable. Check your connection and try again.'));
+        else reject(connectionError('signaling-offline'));
       });
     });
-    return withTimeout(ready,15000,'The public signaling service did not respond.',()=>peer.destroy())
+    return withTimeout(ready,15000,()=>connectionError('signaling-offline'),()=>peer.destroy())
       .catch(error=>{peer.destroy();throw error;});
   }
   async function identity() {
@@ -144,29 +171,67 @@ export function createTableTransport(runtime = globalThis) {
     JSON.stringify([PROTOCOL,base.href,c,remote,challengeNonce,pub])
   );
 
+  function monitorSignaling(peer,onClose) {
+    let retry, hiddenAt = 0;
+    function reconnect() {
+      clearTimeout(retry);
+      if (peer.destroyed || !peer.disconnected) return;
+      try { peer.reconnect(); } catch { /* A later attempt can recover signaling. */ }
+      if (peer.disconnected) retry = setTimeout(reconnect,4000);
+    }
+    function scheduleReconnect() {
+      clearTimeout(retry);
+      retry = setTimeout(reconnect,900);
+    }
+    function resumeSignaling() {
+      if (peer.destroyed) return;
+      // A suspended device may wake up with an apparently open, stale socket.
+      // PeerJS disconnects signaling separately from established data/media.
+      if (peer.open && !peer.disconnected) peer.disconnect();
+      if (peer.disconnected) reconnect();
+    }
+    function onVisibility() {
+      if (runtime.document?.hidden) hiddenAt = Date.now();
+      else if (hiddenAt) {
+        if (Date.now()-hiddenAt > 30000) resumeSignaling();
+        else if (peer.disconnected) reconnect();
+        hiddenAt = 0;
+      }
+    }
+    function onPageShow(event) { if (event.persisted) resumeSignaling(); }
+    runtime.addEventListener?.('online',resumeSignaling);
+    runtime.addEventListener?.('pageshow',onPageShow);
+    runtime.document?.addEventListener?.('visibilitychange',onVisibility);
+    peer.on('disconnected',scheduleReconnect);
+    peer.on('open',()=>clearTimeout(retry));
+    peer.on('close',()=>{
+      clearTimeout(retry);
+      runtime.removeEventListener?.('online',resumeSignaling);
+      runtime.removeEventListener?.('pageshow',onPageShow);
+      runtime.document?.removeEventListener?.('visibilitychange',onVisibility);
+      onClose();
+    });
+  }
+  function recordView(record,token) {
+    const view = getView(record.room,token);
+    if (record.callOnlyTable && view.me.isHost) view.callOnlyTable = true;
+    return view;
+  }
   function activate(c,record,peer,privateKey,release) {
     const host = {record,peer,local:{},members:new Map(),channels:new Set(),privateKey};
     hosts.set(c,host);
-    let retry;
-    peer.on('disconnected',()=>{
-      clearTimeout(retry);
-      const reconnect = () => {
-        if (peer.destroyed || !peer.disconnected) return;
-        try { peer.reconnect(); } catch { /* Try again while tab remains open. */ }
-        retry = setTimeout(reconnect,8000);
-      };
-      retry = setTimeout(reconnect,1200);
-    });
-    peer.on('close',()=>{
-      clearTimeout(retry);
-      if (hosts.get(c)===host) hosts.delete(c);
+    function closeHost() {
+      if (hosts.get(c)!==host) return;
+      hosts.delete(c);
       for (const member of host.members.values()) {
         try { member.send({type:'media:disconnect'}); } catch {}
       }
       host.members.clear();
       for (const ch of host.channels) ch.close();
       release();
-    });
+    }
+    if (peer) monitorSignaling(peer,closeHost);
+    else runtime.addEventListener?.('pagehide',closeHost,{once:true});
     function emitPresence() {
       const participants = Array.from(host.members.values(),m=>({id:m.id,name:m.name,epoch:m.epoch,camera:m.camera,mic:m.mic}));
       for (const m of host.members.values()) {
@@ -204,6 +269,9 @@ export function createTableTransport(runtime = globalThis) {
     }
     host.run = (op,body,token,owner,send,joinKey) => {
       const old = host.record;
+      if (old.callOnlyTable && (op==='join' || op==='media')) {
+        fail(409,'This is a call-only table. Join your group call so the Storyteller can manage your seat.');
+      }
       if (op==='join') {
         if (!noncePattern.test(joinKey || '')) fail(400,'Invalid join request.');
         const retryToken = old.joins[joinKey];
@@ -218,7 +286,7 @@ export function createTableTransport(runtime = globalThis) {
         return {code:c,token:joined.token,view:getView(next.room,joined.token)};
       }
       if (!tokenPattern.test(token||'')) fail(401,'Rejoin the table to continue.');
-      const view = getView(old.room,token);
+      const view = recordView(old,token);
       if (owner!==host.local && view.me.isHost) fail(403,'The Storyteller uses the browser hosting this table.');
       if (op==='get') return {view};
       if (op==='media') { media(view.me,body,owner,send); return {}; }
@@ -237,8 +305,9 @@ export function createTableTransport(runtime = globalThis) {
         try { removed.send({type:'media:disconnect'}); } catch {}
         emitPresence();
       }
-      return {view:getView(next.room,token)};
+      return {view:recordView(next,token)};
     };
+    if (!peer) return host;
     peer.on('connection', ch=>{
       host.channels.add(ch);
       let proven = false, seat = null, closed = false;
@@ -293,10 +362,13 @@ export function createTableTransport(runtime = globalThis) {
       try {
         // Re-read after acquiring the ownership lock, in case the previous tab just closed.
         if (!isNew) record = savedHost(c) || record;
-        const key = await crypto.subtle.importKey('jwk',record.identity.key,algorithm,false,['sign']);
-        peer = await makePeer(await roomId(c));
+        let key;
+        if (!record.callOnlyTable) {
+          key = await crypto.subtle.importKey('jwk',record.identity.key,algorithm,false,['sign']);
+          peer = await makePeer(await roomId(c));
+        }
         if (isNew) save('host:'+c,JSON.stringify(record),true);
-        save('pin:'+c,record.identity.pin,true);
+        if (!record.callOnlyTable) save('pin:'+c,record.identity.pin,true);
         return activate(c,record,peer,key,release);
       } catch (error) {peer?.destroy(); release(); throw error;}
     })();
@@ -315,25 +387,24 @@ export function createTableTransport(runtime = globalThis) {
   }
   async function openGuest(c,key,restoring) {
     const pin = expectedPin(c,restoring);
-    const until = cooldowns.get(key)||0;
-    if (until > Date.now()) fail(503,OFFLINE);
     let peer,ch;
     const pending = new Map();
     const client = {token:null,dead:false};
     let rejectReady;
-    function close() {
+    function close(error = connectionError('session-interrupted')) {
       if (client.dead) return;
       client.dead=true;
-      cooldowns.set(key,Date.now()+2000);
+      if (error.status===503) cooldowns.set(key,{until:Date.now()+1500,error});
       if (client.token) fire(c+':'+client.token,{type:'media:disconnect'});
-      for (const p of pending.values()) p.reject(new TableError(503,OFFLINE));
+      for (const p of pending.values()) p.reject(error);
       pending.clear();
-      rejectReady?.(new TableError(503,OFFLINE));
+      rejectReady?.(error);
       try { ch?.close(); } catch {}
       try { peer?.destroy(); } catch {}
     }
     try {
-      peer = await makePeer(undefined);
+      // An explicit random ID avoids an additional HTTP /id request to PeerServer.
+      peer = await makePeer('guest-'+crypto.randomUUID());
       const target = await roomId(c);
       ch = peer.connect(target,{reliable:true,serialization:'binary'});
       const hello = nonce();
@@ -341,11 +412,12 @@ export function createTableTransport(runtime = globalThis) {
         rejectReady = reject;
         let verified=false,checking=false;
         peer.on('error',error=>{
-          if (error?.type==='peer-unavailable' || !ch.open) close();
+          if (error?.type==='peer-unavailable') close(connectionError('host-offline'));
+          else if (!ch.open) close(connectionError(error?.type==='webrtc' ? 'direct-connection' : 'signaling-offline'));
         });
         ch.on('open',()=>ch.send({kind:'hello',nonce:hello}));
-        ch.on('error',close);
-        ch.on('close',close);
+        ch.on('error',()=>close(connectionError(verified ? 'session-interrupted' : 'direct-connection')));
+        ch.on('close',()=>close(connectionError(verified ? 'session-interrupted' : 'direct-connection')));
         ch.on('data',async msg=>{
           if (!msg || client.dead) return;
           if (!verified && msg.kind==='proof' && !checking) {
@@ -368,24 +440,25 @@ export function createTableTransport(runtime = globalThis) {
           if (msg.kind==='reply' && pending.has(msg.id)) {
             const p=pending.get(msg.id);
             pending.delete(msg.id);
-            if (!Number.isInteger(msg.status) || msg.status<200 || msg.status>599) p.reject(new TableError(503,OFFLINE));
+            if (!Number.isInteger(msg.status) || msg.status<200 || msg.status>599) p.reject(connectionError('session-interrupted'));
             else p.resolve({status:msg.status,body:msg.body});
           }
         });
       });
-      await withTimeout(ready,17000,OFFLINE,close);
+      await withTimeout(ready,24000,()=>connectionError(ch.open ? 'host-unresponsive' : 'direct-connection'),close);
+      cooldowns.delete(key);
       client.rpc = (op,body,token,joinKey) => {
-        if (client.dead || !ch.open) fail(503,OFFLINE);
+        if (client.dead || !ch.open) throw connectionError('session-interrupted');
         const id = nonce();
         const wait = new Promise((resolve,reject)=>{
           pending.set(id,{resolve,reject});
           try {ch.send({kind:'rpc',id,op,body,token,joinKey});}
           catch {close();}
         });
-        return withTimeout(wait,14000,OFFLINE,close).finally(()=>pending.delete(id));
+        return withTimeout(wait,14000,()=>connectionError('session-interrupted'),close).finally(()=>pending.delete(id));
       };
       return client;
-    } catch (error) {close();throw error;}
+    } catch (error) {close(error);throw error;}
   }
   async function guest(c,key,restoring) {
     let attempt = guests.get(key);
@@ -395,27 +468,52 @@ export function createTableTransport(runtime = globalThis) {
       if (guests.get(key)===attempt) guests.delete(key);
       return guest(c,key,restoring);
     }
-    attempt = openGuest(c,key,restoring);
+    const cached = cooldowns.get(key);
+    if (cached?.until > Date.now()) throw cached.error;
+    attempt = (async()=>{
+      try { return await openGuest(c,key,restoring); }
+      catch (error) {
+        // The host can be registering its room after wake/reload. Retry only
+        // discovery, before any application RPC or private bearer is sent.
+        if (error.reason!=='host-offline') throw error;
+        await new Promise(resolve=>setTimeout(resolve,900));
+        return openGuest(c,key,restoring);
+      }
+    })();
     guests.set(key,attempt);
     try {return await attempt;}
     catch (error) {if (guests.get(key)===attempt) guests.delete(key);throw error;}
   }
+  function ticketKey(c,name) { return ns+'pending-join:'+c+':'+String(name).trim().toLowerCase(); }
   function joinId(c,name) {
-    const k = 'join:'+c+':'+String(name).trim().toLowerCase();
-    let j=saved(k);
-    if (!j) {j=nonce(); save(k,j);}
-    return j;
+    const key = ticketKey(c,name);
+    let ticket = joinTickets.get(key);
+    // Duplicating/opening a tab may copy sessionStorage. Only a real reload
+    // resumes an unfinished join; a fresh tab starts with its own identity.
+    if (!ticket && reloaded) {
+      try { ticket = runtime.sessionStorage?.getItem(key); } catch {}
+    }
+    if (!noncePattern.test(ticket||'')) ticket=nonce();
+    joinTickets.set(key,ticket);
+    try { runtime.sessionStorage?.setItem(key,ticket); } catch {}
+    return ticket;
+  }
+  function finishJoin(c,name) {
+    const key = ticketKey(c,name);
+    joinTickets.delete(key);
+    try { runtime.sessionStorage?.removeItem(key); } catch {}
   }
   async function run(c,op,body,token) {
     if (op!=='join' && !tokenPattern.test(token||'')) fail(401,'Rejoin the table to continue.');
-    if (op!=='join') {
-      const local = hosts.get(c)?.record || savedHost(c);
-      if (local && local.room.host.token===token) {
-        expectedPin(c,true);
-        const host = await startHost(c,local,false);
-        const data = host.run(op,body,token,host.local,e=>fire(c+':'+token,e));
-        return {status:200,body:data};
-      }
+    const local = hosts.get(c)?.record || savedHost(c);
+    if (op!=='join' && local && local.room.host.token===token) {
+      if (!local.callOnlyTable) expectedPin(c,true);
+      const host = await startHost(c,local,false);
+      const data = host.run(op,body,token,host.local,e=>fire(c+':'+token,e));
+      return {status:200,body:data};
+    }
+    if (local?.callOnlyTable && !(invitedCode===c && invitedKey)) {
+      fail(409,'This is a call-only table. Join the group call and ask the Storyteller to add your seat.');
     }
     const joining = op==='join';
     const ticket = joining ? joinId(c,body?.name) : null;
@@ -424,6 +522,7 @@ export function createTableTransport(runtime = globalThis) {
     if (token) client.token=token;
     const result = await client.rpc(op,body,token,ticket);
     if (joining && result.status===201) {
+      finishJoin(c,body?.name);
       client.token=result.body.token;
       guests.set(c+':'+client.token,Promise.resolve(client));
       guests.delete(key);
@@ -446,14 +545,16 @@ export function createTableTransport(runtime = globalThis) {
         if (!body || Array.isArray(body) || typeof body!=='object') fail(400,'Invalid table request.');
       }
       if (url.pathname==='/api/rooms' && method==='POST') {
-        const ident=await identity();
+        const callOnlyTable=body.callOnlyTable===true;
+        const ident=callOnlyTable ? null : await identity();
         for (let i=0;i<6;i++) {
           const c=code();
           if (saved('host:'+c) || saved('pin:'+c)) continue;
           const {room,token}=createRoom({code:c,name:body.name,title:body.title,discordUrl:body.discordUrl});
-          try {await startHost(c,{room,identity:ident,joins:{}},true);}
+          const record={room,identity:ident,joins:{},callOnlyTable};
+          try {await startHost(c,record,true);}
           catch (error) {if (error.status===409) continue;throw error;}
-          return response(201,{code:c,token,view:getView(room,token)});
+          return response(201,{code:c,token,view:recordView(record,token)});
         }
         fail(503,'Could not reserve a room code. Try again.');
       }
