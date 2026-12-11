@@ -177,13 +177,18 @@ export function startRoom(session) {
     const buttons=seats.map(p=>'<button type="button" class="botc-btn" data-act="sharePrivateSeat" data-id="'+esc(p.id)+'">'+ico('lock')+' Share '+esc(p.name)+'’s private seat link</button>').join('');
     return '<section class="botc-role-box"><h3>Private seat links</h3><div class="botc-stack">'+buttons+'</div></section>';
   }
+  function relayOption() {
+    if(!host() || view.relayTable || view.phase==='ended') return '';
+    return '<div class="botc-private-link">'+btn('enableRelay','Enable live code joins via relay')+
+      '<p class="botc-caption">Let players reach this table through a free public relay. Your current seats and room code stay the same.</p></div>';
+  }
   function tablePanel() {
     const me=person(view.me.id);
     if(view.ballot) return ballotPanel();
     if(view.phase==='ended') return panelHead('flag','Game over')+'<p class="botc-outcome">'+esc(view.outcome)+'</p>'+(host()?btn('reset','Prepare another game','botc-primary'):'<p class="botc-muted">The Storyteller can start another game with the same seats.</p>');
     if(view.phase==='lobby') return (host()?panelHead('cards','Prepare the table','Gather your friends and deal characters privately.')+
       '<div class="botc-stack">'+btn('addCallSeat',ico('voice')+' Add a player on Discord','',view.players.length>=25)+btn('deal',ico('cards')+' Deal characters','',!view.players.length)+btn('firstNight',ico('moon')+' Begin first night','botc-primary',!view.players.length)+'</div><p class="botc-caption">'+
-      (view.players.length?'Select any seat to edit its character or position.':view.callOnlyTable?'Add someone from your call to take the first seat.':'Invite a friend to take the first seat.')+'</p>':
+      (view.players.length?'Select any seat to edit its character or position.':view.callOnlyTable?'Add someone from your call to take the first seat.':'Invite a friend to take the first seat.')+'</p>'+relayOption():
       panelHead('bell','You’re seated','Your Storyteller will begin the first night when everyone is ready.'));
     if(view.phase==='night') return (host()?panelHead('moon','Run the night',view.players.some(p=>p.callOnly)?'Send private night prompts to call players by direct message.':'Use private messages to ask for choices and send information.')+
       '<div class="botc-stack">'+(view.callOnlyTable?'':btn('compose',ico('message')+' Send a private message','',!messageRecipients().length))+btn('day',ico('sun')+' Wake the town','botc-primary')+'</div>':
@@ -324,9 +329,27 @@ export function startRoom(session) {
     if(!eligible.length || !available.length) return;
     open('nominate','Open a nomination',(host()?label('Nominator','<select name="nominatorId">'+namesOptions(eligible)+'</select>'):'<p class="botc-muted">You can nominate once today.</p>')+label('Nominee','<select name="playerId">'+namesOptions(available)+'</select>'),'Open vote');
   }
-  async function copy(text) {
-    try {await navigator.clipboard.writeText(text); if(!active) return; close(); flash('Room link copied.');}
-    catch {open('copy','Invite friends to the live table',label('Live room invite link','<input readonly value="'+esc(text)+'">')); get('dialog input')?.select();}
+  async function copy(text, codeOnly=false) {
+    try {await navigator.clipboard.writeText(text); if(!active) return; close(); flash(codeOnly?'Room code copied.':'Room link copied.');}
+    catch {open('copy','Invite friends to the live table',label(codeOnly?'Room code':'Live room invite link','<input readonly value="'+esc(text)+'">')); get('dialog input')?.select();}
+  }
+  function showLiveInvite() {
+    if(view.callOnlyTable) return;
+    const legacyRelay=view.relayTable && !view.code.startsWith('1');
+    const instructions=legacyRelay
+      ? 'Friends can open Join with code, enter this code and their name, then select “Use the free relay”. The live invite below preselects that option.'
+      : 'Friends can open Join with code, enter this code and their name, then select Join table.';
+    const privateHelp=host()&&view.players.some(p=>p.callOnly)?'<p class="botc-caption">For individual character cards, open <strong>Controls → Private seat links</strong>. Send each card directly to its player.</p>':'';
+    open('invite','Invite friends to the live table','<p class="botc-muted">'+esc(instructions)+'</p><div class="botc-invite-code" aria-label="Room code">'+esc(view.code)+'</div>'+
+      btn('copyCode',ico('share')+' Copy room code','botc-primary')+label('Live room invite link','<input readonly value="'+esc(roomHref())+'">')+
+      btn('copy',ico('share')+' Copy live room link')+privateHelp);
+  }
+  async function enableRelay(button) {
+    if(!host() || view.relayTable) return;
+    const text=button.textContent;
+    button.disabled=true; button.textContent='Connecting to relay…';
+    if(await send({type:'enableRelay'})) {showLiveInvite(); return;}
+    if(button.isConnected) {button.disabled=false; button.textContent=text;}
   }
   function refreshPrivateSeatLink() {
     const p=person(selection);
@@ -399,16 +422,13 @@ export function startRoom(session) {
     const act=el.dataset.act;
     switch(act) {
       case 'back': leave(); break;
-      case 'invite': {
-        if(view.callOnlyTable) break;
-        const privateHelp=host()&&view.players.some(p=>p.callOnly)?'<p class="botc-caption">For individual character cards, open <strong>Controls → Private seat links</strong>. Send each card directly to its player.</p>':'';
-        open('invite','Invite friends to the live table','<p class="botc-muted">Share this link with friends who will join the table in their browsers. They can also enter the room code in the lobby.</p><div class="botc-invite-code">'+esc(view.code)+'</div>'+label('Live room invite link','<input readonly value="'+esc(roomHref())+'">')+btn('copy',ico('share')+' Copy live room link','botc-primary')+privateHelp);
-        break;
-      }
+      case 'invite': showLiveInvite(); break;
+      case 'copyCode': copy(view.code,true); break;
+      case 'enableRelay': enableRelay(el); break;
       case 'copy': copy(roomHref()); break;
       case 'settings':
         if(view.phase==='ended'){ open('settings','Table settings','<p class="botc-muted">This game has ended. Prepare another game to change table settings.</p>'); break; }
-        open('discord','Table settings',label('Discord voice channel or invite','<input name="url" type="url" placeholder="https://discord.gg/…" maxlength="180" value="'+esc(view.discordUrl)+'">')+'<p class="botc-caption">Use a Discord server invite or a link to a voice channel. The table is saved in this browser. If you lose the connection, reopen Blood on the Clocktower here and return to your table.</p>'+btn('end','End game…','botc-danger'),'Save settings'); break;
+        open('discord','Table settings',label('Discord voice channel or invite','<input name="url" type="url" placeholder="https://discord.gg/…" maxlength="180" value="'+esc(view.discordUrl)+'">')+'<p class="botc-caption">Use a Discord server invite or a link to a voice channel. The table is saved in this browser. If you lose the connection, reopen Blood on the Clocktower here and return to your table.</p>'+(view.relayTable?'<p class="botc-caption">The free relay is enabled for live code joins.</p>':relayOption())+btn('end','End game…','botc-danger'),'Save settings'); break;
       case 'addCallSeat':
         open('addCallSeat','Add a player on Discord',label('Player name','<input name="name" required maxlength="32" autocomplete="off" placeholder="Name at the table">')+'<p class="botc-caption">Use any group call. This player can see a private character card and tell you their nominations and votes on the call.</p>','Add player'); break;
       case 'sharePrivateSeat': shareSeat(el.dataset.id); break;

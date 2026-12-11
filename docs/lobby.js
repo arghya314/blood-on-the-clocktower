@@ -1,5 +1,5 @@
 import { isCallSeatHash, renderCallSeat } from './call-seat.js';
-import { tableFetch } from './transport.js';
+import { isRoomCode, tableFetch } from './transport.js';
 import { loadRelay, saveRelay } from './ice.js';
 
 const storageScope = 'blood-on-the-clocktower:' + new URL('./', location.href).pathname;
@@ -8,7 +8,6 @@ const legacySeatsKey = storageScope + ':seats';
 const tabSeatKey = storageScope + ':active-seat';
 const recoveryPrefix = storageScope + ':recovery:';
 const pauseKey = storageScope + ':lobby';
-const roomCode = /^[A-HJ-NP-Z2-9]{6}$/;
 const dialog = document.getElementById('botc-dialog');
 const content = document.getElementById('botc-dialog-content');
 const status = document.getElementById('botc-status');
@@ -39,7 +38,7 @@ function write(key, value, tab = false) {
   } catch { return false; }
 }
 function validSeat(seat) {
-  return seat && typeof seat.token === 'string' && roomCode.test(seat.code);
+  return seat && typeof seat.token === 'string' && isRoomCode(seat.code);
 }
 function activeSeat() {
   const seat = memorySession || read(tabSeatKey, true);
@@ -79,7 +78,7 @@ function savedSeats(code = '') {
 function remember(session) {
   const me = session.view.me;
   memorySession = {code:session.code, token:session.token, id:me.id, name:me.name, isHost:me.isHost,
-    title:session.view.title, at:Date.now()};
+    title:session.view.title, viaRelay:session.viaRelay, at:Date.now()};
   const tabSaved = write(tabSeatKey, memorySession, true);
   const durable = write(recoveryKey(memorySession), memorySession);
   return tabSaved || durable;
@@ -106,7 +105,7 @@ function announce(text) {
 }
 function clearLaunchParams() {
   const url = new URL(location.href);
-  for (const key of ['room','create','voice','discord']) url.searchParams.delete(key);
+  for (const key of ['room','create','voice','discord','relay']) url.searchParams.delete(key);
   const fragment = new URLSearchParams(url.hash.slice(1));
   if (fragment.has('key')) {
     fragment.delete('key');
@@ -141,7 +140,7 @@ function updateResumeLabel() {
 function showInviteSeats(code) {
   const group = content.querySelector('.botc-invite-seats');
   if (!group) return;
-  inviteSeats = roomCode.test(code) ? savedSeats(code) : [];
+  inviteSeats = isRoomCode(code) ? savedSeats(code) : [];
   group.replaceChildren();
   group.hidden = !inviteSeats.length;
   if (!inviteSeats.length) return;
@@ -181,17 +180,20 @@ async function enter(session) {
   window.scrollTo(0, 0);
   if (!persisted) announce('Your browser could not save this seat. Keep this tab open during the game.');
 }
-async function restore(saved, attempt) {
-  const data = await request('/api/rooms/' + saved.code, { headers: { Authorization: 'Bearer ' + saved.token } });
+async function restore(saved, attempt, viaRelay) {
+  const data = await request('/api/rooms/' + saved.code, {
+    headers: { Authorization: 'Bearer ' + saved.token },
+    ...(typeof viaRelay === 'boolean' ? { relayTable: viaRelay } : {})
+  });
   if (attempt !== visit) return;
-  await enter({ ...saved, view: data.view });
+  await enter({ ...saved, viaRelay, view: data.view });
 }
-async function resumeSeat(saved) {
+async function resumeSeat(saved, viaRelay=saved.viaRelay) {
   if (pending) return;
   const attempt = ++visit;
   pending = true;
   resumeButton.disabled = true;
-  try { await restore(saved, attempt); }
+  try { await restore(saved, attempt, viaRelay); }
   catch (error) {
     if (attempt !== visit) return;
     if ([401, 403].includes(error.status)) {
@@ -210,13 +212,17 @@ const forms = {
   create: '<h2 id="botc-lobby-dialog-title">Create a table</h2><p>Your browser hosts this table. Keep this tab open and your device awake while your friends play.</p><form data-mode="create">'+
     fieldName+'<label>Table name<input name="title" maxlength="64" placeholder="Town Square"></label>'+
     '<label><span class="botc-field-label">Discord link <small>(optional)</small></span><input name="discordUrl" type="url" maxlength="180" autocomplete="off" placeholder="Invite or voice channel link"></label>'+
+    '<label class="botc-call-option"><input type="checkbox" name="relayTable" aria-label="Use a free relay for live code joins"><span>Use a free relay for live code joins<small>Get a code starting with 1. Friends enter the code and their name to play through a public relay.</small></span></label>'+
     '<label class="botc-call-option"><input type="checkbox" name="callOnlyTable"><span>Seat everyone by group call<small>Send private character links and count votes for players on your call.</small></span></label>'+
     formError+'<button class="botc-lobby-btn botc-lobby-btn-gold botc-form-button" type="submit">Create table</button></form>',
-  join: '<h2 id="botc-lobby-dialog-title">Join a table</h2><p>Enter the six-character code while your Storyteller has the table open.</p><form data-mode="join">'+
+  join: '<h2 id="botc-lobby-dialog-title">Join a live table</h2><p>Enter the six-character room code from your Storyteller and your name.</p><form data-mode="join">'+
     '<label>Room code<input id="botc-code" name="code" minlength="6" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Room code" required></label>'+
-    fieldName+formError+'<button class="botc-lobby-btn botc-lobby-btn-rose botc-form-button" type="submit">Join table</button></form><div class="botc-invite-seats" hidden></div>',
+    fieldName+'<p class="botc-relay-notice" data-code-relay hidden>Codes starting with 1 connect through a free public relay when you join.</p>'+
+    '<label class="botc-call-option" data-join-relay><input type="checkbox" name="relayTable" aria-label="Use the free relay"><span>Use the free relay<small>Choose this if your Storyteller enabled relay joins for this table.</small></span></label>'+
+    formError+'<button class="botc-lobby-btn botc-lobby-btn-rose botc-form-button" type="submit">Join table</button>'+
+    '<button class="botc-help-link botc-relay-retry" type="button" data-retry-relay hidden>Retry through free relay</button></form><div class="botc-invite-seats" hidden></div>',
   guide: '<h2 id="botc-lobby-dialog-title">How to play</h2>'+
-    '<ol class="botc-help-steps"><li><strong>Gather your group.</strong> One friend creates a table as Storyteller. Everyone opens that table’s invite and chooses a name to join. To try a player seat yourself, open the invite in a second tab.</li>'+
+    '<ol class="botc-help-steps"><li><strong>Gather your group.</strong> One friend creates a table as Storyteller. Friends select <em>Join with code</em> and enter the room code and their name. They can also open the live invite. To try a player seat yourself, open the invite in a second tab.</li>'+
     '<li><strong>Prepare the night.</strong> The Storyteller brings a script, deals characters, and sends private information. Each player can reveal their own character at their seat.</li>'+
     '<li><strong>Meet in the square.</strong> Talk with your group on Discord. Use the table to nominate and vote. The Storyteller runs character abilities and announces the outcome.</li></ol>'+
     '<p><strong>Returning to a seat?</strong> Reopen the table in the same browser on the same device. The Storyteller’s browser keeps the game record. Clearing its site data removes that copy.</p>'+
@@ -226,14 +232,25 @@ const forms = {
     '<p>Gather in a Discord voice channel for game chat. You can turn on your camera in Discord and keep the tabletop open in your browser.</p>'+
     '<h3>Link your channel</h3><p>The Storyteller can paste a Discord channel link or server invite when creating the table or later in <em>Table settings</em>. Players can then select <em>Open Discord</em> from the table.</p>',
   relay: '<h2 id="botc-lobby-dialog-title">Connection settings</h2>'+
-    '<p>Most tables connect automatically. If your network blocks live game updates and you have your own TURN relay, enter its settings for this tab.</p>'+
+    '<p>For a direct table connection, you can enter your own TURN relay here. The free relay option in Create table and Join with code works without TURN credentials.</p>'+
     '<form data-mode="relay" autocomplete="off"><label>TURN server address<input name="url" type="text" placeholder="turns:relay.example.org:5349" required autocapitalize="none" spellcheck="false"></label>'+
     '<label>Relay username<input name="username" type="text" autocapitalize="none" spellcheck="false"></label>'+
     '<label>Relay password<input name="credential" type="password" autocomplete="off"></label>'+formError+
     '<button class="botc-lobby-btn botc-lobby-btn-gold botc-form-button" type="submit">Save settings</button>'+
     '<button class="botc-help-link botc-clear-relay" type="submit" value="clear" formnovalidate hidden>Clear saved relay</button></form>'
 };
-function showDialog(mode, { code = '', voice = '' } = {}) {
+function usesJoinRelay(form) {
+  return form.elements.code.value.trim().startsWith('1') || form.elements.relayTable.checked;
+}
+function displayJoinMode(form) {
+  const byCode=form.elements.code.value.trim().startsWith('1');
+  form.querySelector('[data-code-relay]').hidden=!byCode;
+  form.querySelector('[data-join-relay]').hidden=byCode;
+  form.elements.relayTable.disabled=byCode;
+  form.querySelector('button[type="submit"]').textContent=!byCode && form.elements.relayTable.checked ? 'Join through free relay' : 'Join table';
+  form.querySelector('[data-retry-relay]').hidden=true;
+}
+function showDialog(mode, { code = '', voice = '', relay = false } = {}) {
   if (!forms[mode] || pending) return;
   visit++;
   content.innerHTML = forms[mode];
@@ -247,13 +264,34 @@ function showDialog(mode, { code = '', voice = '' } = {}) {
       content.querySelector('.botc-clear-relay').hidden = false;
     }
   }
+  if (mode === 'create') {
+    const form=content.querySelector('form');
+    form.addEventListener('change', event => {
+      if (!event.target.checked) return;
+      if (event.target === form.elements.callOnlyTable) form.elements.relayTable.checked=false;
+      if (event.target === form.elements.relayTable) form.elements.callOnlyTable.checked=false;
+    });
+  }
   const codeInput = content.querySelector('[name="code"]');
   if (codeInput) {
+    const form=codeInput.form;
     codeInput.value = code;
+    form.elements.relayTable.checked=relay;
+    displayJoinMode(form);
+    form.elements.relayTable.addEventListener('change',()=>displayJoinMode(form));
+    codeInput.addEventListener('paste',e=>{
+      const pasted=e.clipboardData?.getData('text')?.trim().toUpperCase();
+      if(!pasted || !isRoomCode(pasted)) return;
+      e.preventDefault(); codeInput.value=pasted; codeInput.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    form.querySelector('[data-retry-relay]').addEventListener('click',()=>{
+      form.elements.relayTable.checked=true; displayJoinMode(form); form.requestSubmit();
+    });
     showInviteSeats(code);
     codeInput.addEventListener('input', () => {
       codeInput.value = codeInput.value.toUpperCase();
       codeInput.setCustomValidity('');
+      displayJoinMode(form);
       showInviteSeats(codeInput.value.trim());
     });
   }
@@ -303,7 +341,8 @@ content.addEventListener('submit', async event => {
   const name = data.get('name').trim();
   const code = String(data.get('code') || '').trim().toUpperCase();
   const create = form.dataset.mode === 'create';
-  if (!create && !roomCode.test(code)) {
+  const viaRelay = create ? data.has('relayTable') && !data.has('callOnlyTable') : usesJoinRelay(form);
+  if (!create && !isRoomCode(code)) {
     form.elements.code.setCustomValidity('Enter a six-character room code from your Storyteller.');
     form.elements.code.reportValidity();
     return;
@@ -315,13 +354,17 @@ content.addEventListener('submit', async event => {
   try {
     const session = await request(create ? '/api/rooms' : '/api/rooms/' + code + '/join', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(create ? { name, title: data.get('title').trim(), discordUrl: data.get('discordUrl').trim(), callOnlyTable: data.has('callOnlyTable') } : { name })
+      body: JSON.stringify(create ? { name, title: data.get('title').trim(), discordUrl: data.get('discordUrl').trim(), callOnlyTable: data.has('callOnlyTable'), relayTable:viaRelay } : { name, relayTable:viaRelay })
     });
-    await enter(session);
+    await enter({ ...session, viaRelay });
   } catch (error) {
     let message = error.message;
     if (create && error.status === 503 && !data.has('callOnlyTable')) {
-      message += ' Select “Seat everyone by group call” to host without a live connection.';
+      message += viaRelay ? ' You can also host with “Seat everyone by group call”.' : ' You can also select “Use a free relay for live code joins” or seat everyone by group call.';
+    }
+    if (!create && !viaRelay && (error.status >= 500 || error.status === 404)) {
+      form.querySelector('[data-retry-relay]').hidden=false;
+      message += ' If the Storyteller enabled the free relay, you can retry here.';
     }
     errorBox.textContent = message;
     errorBox.hidden = false;
@@ -338,7 +381,7 @@ resumeButton.addEventListener('click', () => {
 content.addEventListener('click', event => {
   const choice = event.target.closest('[data-resume-seat]');
   const saved = choice && inviteSeats[Number(choice.dataset.resumeSeat)];
-  if (saved && !pending) resumeSeat(saved);
+  if (saved && !pending) resumeSeat(saved, usesJoinRelay(content.querySelector('form[data-mode="join"]')));
 });
 window.addEventListener('storage', event => {
   if (isCallSeatHash(location.hash)) return;
@@ -369,7 +412,7 @@ function boot() {
   if (create && invite === null) clearLaunchParams();
   if (invite !== null) {
     const code = invite.trim().toUpperCase();
-    showDialog('join', { code: roomCode.test(code) ? code : '' });
+    showDialog('join', { code: isRoomCode(code) ? code : '', relay: params.get('relay') === '1' });
   } else if (create) {
     showDialog('create', { voice: params.get('voice') || params.get('discord') || '' });
   } else {

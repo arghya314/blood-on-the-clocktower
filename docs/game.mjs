@@ -77,11 +77,15 @@ export function createRoom({ code, name, title, discordUrl } = {}) {
 
 function addSeat(room, name, callOnly) {
   requireThat(room.phase === 'lobby', 'This game has started. Existing players can return using their original browser.', 409);
-  requireThat(room.players.length < 25, 'This table already has 25 players.', 409);
   const displayName = field(name, 'your name', 32);
   const nameKey = displayName.toLowerCase();
-  requireThat(![room.host, ...room.players].some(seat => seat.name.toLowerCase() === nameKey),
-    'That name is taken. Use another name.', 409);
+  const existing = room.players.find(seat => seat.name.toLowerCase() === nameKey);
+  if (!callOnly && existing?.callOnly) {
+    const alternative = room.players.length < 25 ? ' You can also choose a different name.' : '';
+    throw new GameError('The Storyteller already added a Discord seat under this name. Ask them to remove that seat before the first night, then join again with this name.' + alternative, 409);
+  }
+  requireThat(room.players.length < 25, 'This table already has 25 players.', 409);
+  requireThat(!existing && room.host.name.toLowerCase() !== nameKey, 'That name is taken. Use another name.', 409);
   const player = freshPlayer(crypto.randomUUID(), displayName, callOnly ? null : newToken(), callOnly);
   room.players.push(player);
   record(room, `${displayName} took a seat.`);

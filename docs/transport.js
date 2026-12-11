@@ -2,7 +2,7 @@ import {applyAction, createRoom, getView, joinRoom, GameError} from './game.mjs'
 import {iceConfiguration} from './ice.js';
 
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const codePattern = /^[A-Z2-9]{6}$/;
+export const isRoomCode = value => typeof value==='string' && /^(?:[A-Z2-9]{6}|1[A-HJ-NP-Z2-9]{5})$/.test(value);
 const tokenPattern = /^[a-f0-9]{64}$/;
 const noncePattern = /^[a-zA-Z0-9_-]{16,96}$/;
 const encoder = new TextEncoder();
@@ -10,7 +10,8 @@ const PROTOCOL = 'blood-on-the-clocktower-v1';
 const connectionMessages = {
   'host-offline': 'The connection service could not find this table. Ask the Storyteller to reopen the original table, keep its tab open, and copy its invite again.',
   'signaling-offline': 'This browser could not reach the PeerJS connection service. Check your internet connection, then try again. Switching Wi-Fi or using a personal hotspot may help.',
-  'direct-connection': 'The browsers could not open a direct connection. Try switching one device between Wi-Fi and mobile data, or use a personal hotspot. For a restricted network, use a TURN relay in Connection settings, or ask the Storyteller to select “Add a player on Discord” and take your seat over the call.',
+  'direct-connection': 'The browsers could not open a direct connection. Ask the Storyteller to enable live code joins via relay, then select “Join through free relay” with the same room code. You can also switch between Wi-Fi and a personal hotspot, or configure TURN in Connection settings.',
+  'relay-offline': 'The room relay could not connect. Check your internet connection and ask the Storyteller to keep the table open.',
   'host-unresponsive': 'The connection opened, but the Storyteller’s tab did not answer. Ask them to bring the original table back to the foreground and try again.',
   'session-interrupted': 'The table connection was interrupted. Bring the Storyteller’s tab to the foreground and reconnect. Check the table before repeating your last action.'
 };
@@ -38,7 +39,7 @@ function from64(text) {
   return Uint8Array.from(atob(text.replace(/-/g,'+').replace(/_/g,'/')), c=>c.charCodeAt(0));
 }
 const nonce = () => base64(crypto.getRandomValues(new Uint8Array(24)));
-const code = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), n=>alphabet[n%32]).join('');
+const code = relay => (relay?'1':'')+Array.from(crypto.getRandomValues(new Uint8Array(relay?5:6)), n=>alphabet[n%32]).join('');
 const digest = async bytes => base64(await crypto.subtle.digest('SHA-256',bytes));
 const algorithm = {name:'ECDSA',namedCurve:'P-256'};
 const signature = {name:'ECDSA',hash:'SHA-256'};
@@ -61,7 +62,7 @@ export function createTableTransport(runtime = globalThis) {
   const invitedCode = (here.searchParams.get('room') || '').toUpperCase();
   const invitedKey = new URLSearchParams(here.hash.slice(1)).get('key');
   const memories = new Map(), hosts = new Map(), guests = new Map();
-  const starting = new Map(), cooldowns = new Map(), joinTickets = new Map();
+  const starting = new Map(), cooldowns = new Map(), joinTickets = new Map(), seatRoutes = new Map();
   const reloaded = runtime.performance?.getEntriesByType?.('navigation')?.[0]?.type === 'reload';
   if (!reloaded) {
     // A new or duplicated tab can inherit its opener's sessionStorage.
@@ -97,27 +98,37 @@ export function createTableTransport(runtime = globalThis) {
     return 'botc1-'+(await namespaceDigest).slice(0,16)+'-'+c;
   };
   function inviteUrl(c) {
-    if ((hosts.get(c)?.record || savedHost(c))?.callOnlyTable) return '';
+    const local=hosts.get(c)?.record || savedHost(c);
+    if (local?.callOnlyTable) return '';
     const link = new URL(base);
     link.searchParams.set('room',c);
     const pin = saved('pin:'+c) || (c===invitedCode && invitedKey);
+    if (c.startsWith('1') || local?.relayTable || (pin && saved('relay-invite:'+c)===pin)) link.searchParams.set('relay','1');
     if (pin) link.hash = 'key='+encodeURIComponent(pin);
     return link.href;
   }
-  function makePeer(id) {
-    const Peer = runtime.Peer;
-    if (!Peer) fail(503,'The peer connection library could not load. Reload this page.');
+  async function makePeer(id,relay=false,host=false) {
     let peer;
-    try { peer = new Peer(id,{debug:0,config:iceConfiguration()}); }
-    catch { fail(503,'WebRTC is unavailable in this browser. Open the HTTPS page in a current browser.'); }
+    if (relay) {
+      try {
+        const Peer = runtime.RelayPeer || (await import('./relay-socket.js')).RelayPeer;
+        peer = new Peer(id,{host});
+      } catch { throw connectionError('relay-offline'); }
+    } else {
+      const Peer = runtime.Peer;
+      if (!Peer) fail(503,'The peer connection library could not load. Reload this page.');
+      try { peer = new Peer(id,{debug:0,config:iceConfiguration()}); }
+      catch { fail(503,'WebRTC is unavailable in this browser. Open the HTTPS page in a current browser.'); }
+    }
+    const unavailable = () => connectionError(relay?'relay-offline':'signaling-offline');
     const ready = new Promise((resolve,reject)=>{
       peer.on('open',()=>resolve(peer));
       peer.on('error',error=>{
         if (error?.type === 'unavailable-id') reject(new TableError(409,'This room address is already in use.'));
-        else reject(connectionError('signaling-offline'));
+        else reject(unavailable());
       });
     });
-    return withTimeout(ready,15000,()=>connectionError('signaling-offline'),()=>peer.destroy())
+    return withTimeout(ready,15000,unavailable,()=>peer.destroy())
       .catch(error=>{peer.destroy();throw error;});
   }
   async function identity() {
@@ -125,11 +136,18 @@ export function createTableTransport(runtime = globalThis) {
     const raw = await crypto.subtle.exportKey('raw',pair.publicKey);
     return {key:await crypto.subtle.exportKey('jwk',pair.privateKey),pub:base64(raw),pin:await digest(raw)};
   }
-  const challenge = (c,remote,challengeNonce,pub) => encoder.encode(
-    JSON.stringify([PROTOCOL,base.href,c,remote,challengeNonce,pub])
-  );
+  function challenge(c,remote,challengeNonce,pub,ch,relay) {
+    const fields=[PROTOCOL,base.href,c,remote,challengeNonce,pub];
+    if (relay) {
+      // Authenticate the actual ECDH session. Never accept a binding supplied
+      // in a peer message, or a signature from an unrelated direct channel.
+      if (!/^[a-zA-Z0-9_-]{32,128}$/.test(ch.binding || '')) fail(409,'The relay channel could not be verified.');
+      fields.push('encrypted-ws-v1',ch.binding);
+    }
+    return encoder.encode(JSON.stringify(fields));
+  }
 
-  function monitorSignaling(peer,onClose) {
+  function monitorSignaling(peer,onClose,relay=false) {
     let retry, hiddenAt = 0;
     function reconnect() {
       clearTimeout(retry);
@@ -145,7 +163,7 @@ export function createTableTransport(runtime = globalThis) {
       if (peer.destroyed) return;
       // A suspended device may wake up with an apparently open, stale socket.
       // PeerJS disconnects signaling separately from established game data channels.
-      if (peer.open && !peer.disconnected) peer.disconnect();
+      if (!relay && peer.open && !peer.disconnected) peer.disconnect();
       if (peer.disconnected) reconnect();
     }
     function onVisibility() {
@@ -173,19 +191,22 @@ export function createTableTransport(runtime = globalThis) {
   function recordView(record,token) {
     const view = getView(record.room,token);
     if (record.callOnlyTable && view.me.isHost) view.callOnlyTable = true;
+    if (record.relayTable) view.relayTable = true;
     return view;
   }
-  function activate(c,record,peer,privateKey,release) {
+  function activate(c,record,peer,privateKey,release,primaryRelay,standby) {
     const host = {record,channels:new Set()};
+    const endpoints = new Map(), connecting = new Map(), lastAttempt = new Map();
+    let upgrade;
     hosts.set(c,host);
     function closeHost() {
       if (hosts.get(c)!==host) return;
       hosts.delete(c);
       for (const ch of host.channels) ch.close();
+      for (const endpoint of endpoints.values()) endpoint.destroy();
       release();
     }
-    if (peer) monitorSignaling(peer,closeHost);
-    else runtime.addEventListener?.('pagehide',closeHost,{once:true});
+    runtime.addEventListener?.('pagehide',closeHost,{once:true});
     host.run = (op,body,token,localRequest,joinKey) => {
       const old = host.record;
       if (old.callOnlyTable && op==='join') {
@@ -195,14 +216,14 @@ export function createTableTransport(runtime = globalThis) {
         if (!noncePattern.test(joinKey || '')) fail(400,'Invalid join request.');
         const retryToken = old.joins[joinKey];
         if (retryToken && old.room.players.some(p=>p.token===retryToken)) {
-          return {code:c,token:retryToken,view:getView(old.room,retryToken)};
+          return {code:c,token:retryToken,view:recordView(old,retryToken)};
         }
         const next = structuredClone(old);
         const joined = joinRoom(next.room,{name:body?.name});
         next.joins[joinKey] = joined.token;
         save('host:'+c,JSON.stringify(next),true);
         host.record = next;
-        return {code:c,token:joined.token,view:getView(next.room,joined.token)};
+        return {code:c,token:joined.token,view:recordView(next,joined.token)};
       }
       if (!tokenPattern.test(token||'')) fail(401,'Rejoin the table to continue.');
       const view = recordView(old,token);
@@ -219,46 +240,105 @@ export function createTableTransport(runtime = globalThis) {
       host.record = next;
       return {view:recordView(next,token)};
     };
-    if (!peer) return host;
-    peer.on('connection', ch=>{
-      host.channels.add(ch);
-      let proven = false, seat = null, closed = false;
-      const timer = setTimeout(()=>{ if (!seat) ch.close(); },30000);
-      const cleanup = ()=>{
-        if (closed) return;
-        closed = true;clearTimeout(timer);host.channels.delete(ch);
-      };
-      ch.on('close',cleanup);
-      ch.on('error',cleanup);
-      ch.on('data',async msg=>{
-        if (closed || !msg || typeof msg!=='object') return;
-        try {
-          if (msg.kind==='hello' && !proven && noncePattern.test(msg.nonce || '')) {
-            proven = true;
-            const proof = await crypto.subtle.sign(signature,privateKey,challenge(c,ch.peer,msg.nonce,host.record.identity.pub));
-            if (ch.open) ch.send({kind:'proof',pub:host.record.identity.pub,sig:base64(proof)});
-            return;
+    function attach(endpoint,key,relay) {
+      endpoints.set(relay,endpoint);
+      monitorSignaling(endpoint,()=>{
+        if (endpoints.get(relay)!==endpoint) return;
+        endpoints.delete(relay);
+        if (!endpoints.size) closeHost();
+      },relay);
+      endpoint.on('connection', ch=>{
+        host.channels.add(ch);
+        let proven = false, proving = false, seat = null, closed = false;
+        const timer = setTimeout(()=>{ if (!seat) ch.close(); },30000);
+        const cleanup = ()=>{
+          if (closed) return;
+          closed = true;clearTimeout(timer);host.channels.delete(ch);
+        };
+        ch.on('close',cleanup);
+        ch.on('error',cleanup);
+        ch.on('data',async msg=>{
+          if (closed || !msg || typeof msg!=='object') return;
+          try {
+            if (msg.kind==='hello' && !proven && !proving && noncePattern.test(msg.nonce || '')) {
+              proving = true;
+              const proof = await crypto.subtle.sign(signature,key,challenge(c,ch.peer,msg.nonce,host.record.identity.pub,ch,relay));
+              if (ch.open && !closed) {
+                ch.send({kind:'proof',pub:host.record.identity.pub,sig:base64(proof)});
+                proven=true;
+              }
+              return;
+            }
+            if (!proven || msg.kind!=='rpc' || !noncePattern.test(msg.id || '')) return;
+            if (JSON.stringify(msg).length > 150000) fail(413,'The table request is too large.');
+            if (seat && (msg.op==='join' || msg.token!==seat)) fail(403,'This connection already belongs to a different seat.');
+            const data = host.run(msg.op,msg.body,msg.token,false,msg.joinKey);
+            seat = msg.op==='join' ? data.token : msg.token;
+            clearTimeout(timer);
+            ch.send({kind:'reply',id:msg.id,status:msg.op==='join'?201:200,body:data});
+          } catch (error) {
+            const e = publicError(error);
+            if (ch.open && msg.kind==='rpc') ch.send({kind:'reply',id:msg.id,status:e.status,body:{error:e.error}});
           }
-          if (!proven || msg.kind!=='rpc' || !noncePattern.test(msg.id || '')) return;
-          if (JSON.stringify(msg).length > 150000) fail(413,'The table request is too large.');
-          if (seat && (msg.op==='join' || msg.token!==seat)) fail(403,'This connection already belongs to a different seat.');
-          const data = host.run(msg.op,msg.body,msg.token,false,msg.joinKey);
-          seat = msg.op==='join' ? data.token : msg.token;
-          clearTimeout(timer);
-          ch.send({kind:'reply',id:msg.id,status:msg.op==='join'?201:200,body:data});
-        } catch (error) {
-          const e = publicError(error);
-          if (ch.open && msg.kind==='rpc') ch.send({kind:'reply',id:msg.id,status:e.status,body:{error:e.error}});
-        }
+        });
       });
-    });
+    }
+    // Upgrading a live table adds a transport without disturbing active seats.
+    // Save the latest state after asynchronous connection setup to keep actions
+    // performed during registration, including newly joined players.
+    host.enableRelay = () => {
+      if (endpoints.has(true)) return Promise.resolve();
+      if (connecting.has(true)) return connecting.get(true).then(()=>host.enableRelay());
+      if (upgrade) return upgrade;
+      upgrade=(async()=>{
+        const ident=host.record.identity || await identity();
+        const key=await crypto.subtle.importKey('jwk',ident.key,algorithm,false,['sign']);
+        const endpoint=await makePeer(await roomId(c),true,true);
+        try {
+          if (hosts.get(c)!==host) fail(409,'Reopen the table before enabling the relay.');
+          const current=host.record;
+          const next={...current,identity:ident,callOnlyTable:false,relayTable:true,relayOnly:!!(current.callOnlyTable || current.relayOnly)};
+          save('pin:'+c,ident.pin,true);
+          save('host:'+c,JSON.stringify(next),true);
+          host.record=next;
+          attach(endpoint,key,true);
+        } catch (error) {endpoint.destroy();throw error;}
+      })().finally(()=>{upgrade=null;});
+      return upgrade;
+    };
+    host.maintain = () => {
+      if (!host.record.relayTable || host.record.relayOnly) return;
+      for (const relay of [true,false]) {
+        if (endpoints.has(relay) || connecting.has(relay) || (relay && upgrade)) continue;
+        if (Date.now()-(lastAttempt.get(relay)||0)<15000) continue;
+        lastAttempt.set(relay,Date.now());
+        const attempt=(async()=>{
+          const key=await crypto.subtle.importKey('jwk',host.record.identity.key,algorithm,false,['sign']);
+          const endpoint=await makePeer(await roomId(c),relay,true);
+          if (hosts.get(c)===host && !endpoints.has(relay)) attach(endpoint,key,relay);
+          else endpoint.destroy();
+        })().catch(()=>{}).finally(()=>connecting.delete(relay));
+        connecting.set(relay,attempt);
+      }
+    };
+    if (peer) attach(peer,privateKey,primaryRelay);
+    if (standby) {
+      const alternate=!primaryRelay;
+      lastAttempt.set(alternate,Date.now());
+      const attempt=standby.then(({endpoint})=>{
+        if (hosts.get(c)===host && !endpoint.destroyed) attach(endpoint,privateKey,alternate);
+        else endpoint.destroy();
+      }).catch(()=>{}).finally(()=>connecting.delete(alternate));
+      connecting.set(alternate,attempt);
+    }
+    host.maintain();
     return host;
   }
 
   async function startHost(c,record,isNew) {
     if (hosts.has(c)) return hosts.get(c);
     if (starting.has(c)) return starting.get(c);
-    let release = ()=>{}, peer;
+    let release = ()=>{}, peer, standby;
     const locks = runtime.navigator?.locks;
     const task = (async()=>{
       if (locks) {
@@ -274,15 +354,30 @@ export function createTableTransport(runtime = globalThis) {
       try {
         // Re-read after acquiring the ownership lock, in case the previous tab just closed.
         if (!isNew) record = savedHost(c) || record;
-        let key;
+        let key, primaryRelay=!!record.relayTable;
         if (!record.callOnlyTable) {
           key = await crypto.subtle.importKey('jwk',record.identity.key,algorithm,false,['sign']);
-          peer = await makePeer(await roomId(c));
+          const address=await roomId(c);
+          if (record.relayTable && !record.relayOnly) {
+            // Resume a dual-mode table on whichever route is available first.
+            const attempts=[false,true].map(relay=>makePeer(address,relay,true).then(endpoint=>({endpoint,relay})));
+            let first;
+            try { first=await Promise.any(attempts); }
+            catch (error) { throw error.errors?.[0] || error; }
+            peer=first.endpoint;
+            primaryRelay=first.relay;
+            standby=attempts[primaryRelay ? 0 : 1];
+          } else peer=await makePeer(address,primaryRelay,true);
         }
         if (isNew) save('host:'+c,JSON.stringify(record),true);
         if (!record.callOnlyTable) save('pin:'+c,record.identity.pin,true);
-        return activate(c,record,peer,key,release);
-      } catch (error) {peer?.destroy(); release(); throw error;}
+        return activate(c,record,peer,key,release,primaryRelay,standby);
+      } catch (error) {
+        peer?.destroy();
+        standby?.then(({endpoint})=>endpoint.destroy()).catch(()=>{});
+        release();
+        throw error;
+      }
     })();
     starting.set(c,task);
     try { return await task; } finally { starting.delete(c); }
@@ -297,7 +392,7 @@ export function createTableTransport(runtime = globalThis) {
     if (restoring && !old && !link) fail(409,'Open the original invite link to verify this table before restoring your seat.');
     return link || old;
   }
-  async function openGuest(c,key,restoring) {
+  async function openGuest(c,key,restoring,relay) {
     const pin = expectedPin(c,restoring);
     let peer,ch;
     const pending = new Map();
@@ -315,7 +410,7 @@ export function createTableTransport(runtime = globalThis) {
     }
     try {
       // An explicit random ID avoids an additional HTTP /id request to PeerServer.
-      peer = await makePeer('guest-'+crypto.randomUUID());
+      peer = await makePeer('guest-'+crypto.randomUUID(),relay,false);
       const target = await roomId(c);
       ch = peer.connect(target,{reliable:true,serialization:'binary'});
       const hello = nonce();
@@ -324,11 +419,17 @@ export function createTableTransport(runtime = globalThis) {
         let verified=false,checking=false;
         peer.on('error',error=>{
           if (error?.type==='peer-unavailable') close(connectionError('host-offline'));
-          else if (!ch.open) close(connectionError(error?.type==='webrtc' ? 'direct-connection' : 'signaling-offline'));
+          else if (!ch.open) close(connectionError(relay ? 'relay-offline' : (error?.type==='webrtc' ? 'direct-connection' : 'signaling-offline')));
         });
-        ch.on('open',()=>ch.send({kind:'hello',nonce:hello}));
-        ch.on('error',()=>close(connectionError(verified ? 'session-interrupted' : 'direct-connection')));
-        ch.on('close',()=>close(connectionError(verified ? 'session-interrupted' : 'direct-connection')));
+        ch.on('open',()=>{
+          if (relay && !/^[a-zA-Z0-9_-]{32,128}$/.test(ch.binding || '')) {
+            reject(new TableError(409,'The relay channel could not be verified.'));
+            return;
+          }
+          ch.send({kind:'hello',nonce:hello});
+        });
+        ch.on('error',()=>close(connectionError(verified ? 'session-interrupted' : (relay?'relay-offline':'direct-connection'))));
+        ch.on('close',()=>close(connectionError(verified ? 'session-interrupted' : (relay?'relay-offline':'direct-connection'))));
         ch.on('data',async msg=>{
           if (!msg || client.dead) return;
           if (!verified && msg.kind==='proof' && !checking) {
@@ -339,8 +440,10 @@ export function createTableTransport(runtime = globalThis) {
               const fingerprint = await digest(pub);
               if (pin && pin!==fingerprint) fail(409,'This peer is not the saved Storyteller. Check the invite with your friend.');
               const pubKey = await crypto.subtle.importKey('raw',pub,algorithm,false,['verify']);
-              if (!await crypto.subtle.verify(signature,pubKey,from64(msg.sig),challenge(c,peer.id,hello,msg.pub))) throw Error();
+              if (!await crypto.subtle.verify(signature,pubKey,from64(msg.sig),challenge(c,peer.id,hello,msg.pub,ch,relay))) throw Error();
               if (client.dead) return;
+              const latestPin=expectedPin(c,restoring);
+              if (latestPin && latestPin!==fingerprint) fail(409,'The Storyteller’s saved identity changed. Check your invite.');
               save('pin:'+c,fingerprint);
               verified=true;resolve();
             } catch (error) {reject(error instanceof TableError?error:new TableError(409,'Could not verify the Storyteller’s identity.'));}
@@ -355,7 +458,7 @@ export function createTableTransport(runtime = globalThis) {
           }
         });
       });
-      await withTimeout(ready,24000,()=>connectionError(ch.open ? 'host-unresponsive' : 'direct-connection'),close);
+      await withTimeout(ready,24000,()=>connectionError(ch.open ? 'host-unresponsive' : (relay?'relay-offline':'direct-connection')),close);
       cooldowns.delete(key);
       client.rpc = (op,body,token,joinKey) => {
         if (client.dead || !ch.open) throw connectionError('session-interrupted');
@@ -370,24 +473,24 @@ export function createTableTransport(runtime = globalThis) {
       return client;
     } catch (error) {close(error);throw error;}
   }
-  async function guest(c,key,restoring) {
+  async function guest(c,key,restoring,relay) {
     let attempt = guests.get(key);
     if (attempt) {
       const active = await attempt;
       if (!active.dead) return active;
       if (guests.get(key)===attempt) guests.delete(key);
-      return guest(c,key,restoring);
+      return guest(c,key,restoring,relay);
     }
     const cached = cooldowns.get(key);
     if (cached?.until > Date.now()) throw cached.error;
     attempt = (async()=>{
-      try { return await openGuest(c,key,restoring); }
+      try { return await openGuest(c,key,restoring,relay); }
       catch (error) {
         // The host can be registering its room after wake/reload. Retry only
         // discovery, before any application RPC or private bearer is sent.
         if (error.reason!=='host-offline') throw error;
         await new Promise(resolve=>setTimeout(resolve,900));
-        return openGuest(c,key,restoring);
+        return openGuest(c,key,restoring,relay);
       }
     })();
     guests.set(key,attempt);
@@ -413,12 +516,22 @@ export function createTableTransport(runtime = globalThis) {
     joinTickets.delete(key);
     try { runtime.sessionStorage?.removeItem(key); } catch {}
   }
-  async function run(c,op,body,token) {
+  async function routeKey(c,token) {
+    // Keep bearer secrets out of cross-tab storage keys.
+    if (!seatRoutes.has(token)) seatRoutes.set(token,digest(encoder.encode(token)));
+    return 'route:'+c+':'+await seatRoutes.get(token);
+  }
+  async function run(c,op,body,token,routeOverride) {
     if (op!=='join' && !tokenPattern.test(token||'')) fail(401,'Rejoin the table to continue.');
     const local = hosts.get(c)?.record || savedHost(c);
     if (op!=='join' && local && local.room.host.token===token) {
       if (!local.callOnlyTable) expectedPin(c,true);
       const host = await startHost(c,local,false);
+      if (op==='action' && body?.type==='enableRelay') {
+        await host.enableRelay();
+        return {status:200,body:{view:recordView(host.record,token)}};
+      }
+      host.maintain();
       const data = host.run(op,body,token,true);
       return {status:200,body:data};
     }
@@ -427,12 +540,23 @@ export function createTableTransport(runtime = globalThis) {
     }
     const joining = op==='join';
     const ticket = joining ? joinId(c,body?.name) : null;
-    const key = c+':'+(token || ticket);
-    const client = await guest(c,key,!joining);
+    const explicit = typeof routeOverride==='boolean' ? routeOverride : joining && typeof body?.relayTable==='boolean' ? body.relayTable : undefined;
+    const stored = !joining ? saved(await routeKey(c,token)) : null;
+    const viaInvite = invitedCode===c && here.searchParams.get('relay')==='1';
+    const relay = c.startsWith('1') || (explicit ?? (stored ? stored==='relay' : viaInvite));
+    const prefix=c+':'+(relay?'relay:':'direct:');
+    const key = prefix+(token || ticket);
+    const client = await guest(c,key,!joining,relay);
     const result = await client.rpc(op,body,token,ticket);
+    if (result.status<400 && result.body?.view) {
+      const seatKey=await routeKey(c,joining ? result.body.token : token);
+      const mode=relay?'relay':'direct';
+      if (saved(seatKey)!==mode) save(seatKey,mode);
+      if (result.body.view.relayTable && saved('relay-invite:'+c)!==saved('pin:'+c)) save('relay-invite:'+c,saved('pin:'+c));
+    }
     if (joining && result.status===201) {
       finishJoin(c,body?.name);
-      guests.set(c+':'+result.body.token,Promise.resolve(client));
+      guests.set(prefix+result.body.token,Promise.resolve(client));
       guests.delete(key);
     }
     return result;
@@ -450,12 +574,13 @@ export function createTableTransport(runtime = globalThis) {
       }
       if (url.pathname==='/api/rooms' && method==='POST') {
         const callOnlyTable=body.callOnlyTable===true;
+        const relayTable=body.relayTable===true && !callOnlyTable;
         const ident=callOnlyTable ? null : await identity();
         for (let i=0;i<6;i++) {
-          const c=code();
+          const c=code(relayTable);
           if (saved('host:'+c) || saved('pin:'+c)) continue;
           const {room,token}=createRoom({code:c,name:body.name,title:body.title,discordUrl:body.discordUrl});
-          const record={room,identity:ident,joins:{},callOnlyTable};
+          const record={room,identity:ident,joins:{},callOnlyTable,relayTable,relayOnly:relayTable};
           try {await startHost(c,record,true);}
           catch (error) {if (error.status===409) continue;throw error;}
           return response(201,{code:c,token,view:recordView(record,token)});
@@ -463,11 +588,11 @@ export function createTableTransport(runtime = globalThis) {
         fail(503,'Could not reserve a room code. Try again.');
       }
       const match=/^\/api\/rooms\/([a-zA-Z0-9]{6})(?:\/(join|action))?$/.exec(url.pathname);
-      if (!match || !codePattern.test(match[1].toUpperCase())) fail(404,'Unknown table endpoint.');
+      if (!match || !isRoomCode(match[1].toUpperCase())) fail(404,'Unknown table endpoint.');
       const op=match[2]||'get';
       if (method!==(op==='get'?'GET':'POST')) fail(405,'Unsupported table method.');
       const token = /^Bearer (.+)$/i.exec(new Headers(options.headers).get('Authorization') || '')?.[1];
-      const result=await run(match[1].toUpperCase(),op,body,token);
+      const result=await run(match[1].toUpperCase(),op,body,token,options.relayTable);
       return response(result.status,result.body);
     } catch (error) {
       const e=publicError(error);
