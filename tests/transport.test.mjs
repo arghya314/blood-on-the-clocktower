@@ -6,11 +6,11 @@ import {createTableTransport} from '../docs/transport.js';
 const base = 'https://example.github.io/blood-on-the-clocktower/';
 function storage() {
   const data = new Map();
-  return { getItem:k=>data.get(k) ?? null, setItem:(k,v)=>data.set(k,v), data };
+  return { getItem:k=>data.get(k) ?? null, setItem:(k,v)=>data.set(k,v), removeItem:k=>data.delete(k), key:i=>[...data.keys()][i], get length(){return data.size;}, data };
 }
 
 // Model an ordered WebRTC data channel. Messages cross an explicit clone boundary.
-function network() {
+function network(options={}) {
   const peers = new Map(), packets=[];
   let next=0;
   class Channel extends EventEmitter {
@@ -30,15 +30,21 @@ function network() {
   class Peer extends EventEmitter {
     constructor(id) {
       super();this.id=id || 'guest-'+(++next);this.channels=[];
+      options.register?.(id);
       queueMicrotask(()=>{
-        if (peers.has(this.id)) this.emit('error',{type:'unavailable-id'});
-        else {peers.set(this.id,this);this.emit('open',this.id);}
+        if (options.signalFailure) this.emit('error',{type:'server-error'});
+        else if (peers.has(this.id)) this.emit('error',{type:'unavailable-id'});
+        else {this.open=true;peers.set(this.id,this);this.emit('open',this.id);}
       });
     }
     connect(id) {
       const target=peers.get(id);
       const a=new Channel(id),b=new Channel(this.id);
       a.other=b;b.other=a;
+      if (options.connectFailure) {
+        const type=options.connectFailure();
+        if (type) { queueMicrotask(()=>this.emit('error',{type}));return a; }
+      }
       if (!target) {queueMicrotask(()=>this.emit('error',{type:'peer-unavailable'}));return a;}
       this.channels.push(a);target.channels.push(b);
       queueMicrotask(()=>{
@@ -47,6 +53,12 @@ function network() {
         a.emit('open');b.emit('open');
       });
       return a;
+    }
+    disconnect() {
+      this.open=false;this.disconnected=true;peers.delete(this.id);this.emit('disconnected');
+    }
+    reconnect() {
+      this.disconnected=false;this.open=true;peers.set(this.id,this);this.emit('open',this.id);
     }
     destroy() {
       if (this.destroyed) return;
@@ -58,8 +70,8 @@ function network() {
   }
   return {Peer,peers,packets};
 }
-function device(net,url=base,disk=storage()) {
-  return {transport:createTableTransport({Peer:net.Peer,location:{href:url},localStorage:disk}),disk};
+function device(net,url=base,disk=storage(),tab=storage(),extra={}) {
+  return {transport:createTableTransport({Peer:net.Peer,location:{href:url},localStorage:disk,sessionStorage:tab,...extra}),disk,tab};
 }
 async function call(t,path,body,token) {
   const result=await t.tableFetch(path, {method:body===undefined?'GET':'POST',
@@ -102,7 +114,10 @@ test('private views, concurrent play and restoring the host after reload',async 
   assert.equal(restored.view.players.find(s=>s.id===p.view.me.id).notes,'only the host');
   const guestReload=device(net,base,pd.disk);
   assert.equal((await op(guestReload,p)).view.me.role,'Green Light');
-  assert.equal((await join(device(net,link,pd.disk),h.code,'One')).token,p.token);
+  const freshTab=await join(device(net,link,pd.disk),h.code,'One');
+  assert.equal(freshTab.status,409);
+  assert.equal(freshTab.token,undefined);
+  assert.ok(![...pd.tab.data.keys()].some(k=>k.includes('pending-join')));
 });
 
 test('invalid host fingerprint does not receive the saved bearer; missing host is retriable',async t=>{
@@ -117,6 +132,7 @@ test('invalid host fingerprint does not receive the saved bearer; missing host i
   assert.ok(!JSON.stringify(net.packets).includes(token));
   const missing=await join(device(net),'WWW777','Ghost');
   assert.equal(missing.status,503);
+  assert.match(missing.error,/reopen the original table.*copy its invite/i);
 });
 
 test('media consent, room isolation, authenticated sender identity and seat removal',async t=>{
@@ -147,4 +163,106 @@ test('media consent, room isolation, authenticated sender identity and seat remo
   assert.ok(events[2].some(e=>e.type==='media:disconnect'));
   await assert.rejects(a.transport.sendMedia(sa,signal),/call session/);
   assert.equal(events[3].length,0);
+});
+
+test('separates discovery and direct connection errors, and gives guest peers explicit IDs',async t=>{
+  const ids=[];
+  const options={register:id=>ids.push(id)};
+  const net=network(options); t.after(()=>shutdown(net));
+  const hd=device(net), h=await mk(hd,'Guide'), link=hd.transport.inviteUrl(h.code);
+  options.signalFailure=true;
+  const out=await join(device(net,link),h.code,'Signal');
+  assert.equal(out.status,503);
+  assert.match(out.error,/PeerJS connection service/);
+  options.signalFailure=false;
+  options.connectFailure=()=>'webrtc';
+  const blocked=await join(device(net,link),h.code,'Blocked');
+  assert.equal(blocked.status,503);
+  assert.match(blocked.error,/direct connection.*Wi-Fi.*personal hotspot.*TURN/i);
+  let attempts=0;
+  options.connectFailure=()=>++attempts===1?'peer-unavailable':null;
+  const afterWake=await join(device(net,link),h.code,'Arrived');
+  assert.equal(afterWake.status,201);
+  assert.equal(attempts,2);
+  assert.equal(net.packets.filter(p=>p.payload.kind==='rpc' && p.payload.op==='join').length,1);
+  for(const id of ids.slice(1)) assert.match(id,/^guest-[0-9a-f-]{36}$/);
+});
+
+test('host refreshes its signaling registration when its device comes online',async t=>{
+  const net=network(); t.after(()=>shutdown(net));
+  const windowEvents=new EventTarget();
+  const hd=device(net,base,storage(),storage(),{
+    addEventListener:windowEvents.addEventListener.bind(windowEvents),removeEventListener:windowEvents.removeEventListener.bind(windowEvents)
+  });
+  const h=await mk(hd,'Host');
+  const entry=[...net.peers.values()].find(p=>p.id.startsWith('botc1-'));
+  entry.disconnect();
+  assert.ok(!net.peers.has(entry.id));
+  windowEvents.dispatchEvent(new Event('online'));
+  assert.ok(net.peers.has(entry.id));
+  assert.equal((await join(device(net,hd.transport.inviteUrl(h.code)),h.code,'First')).status,201);
+});
+
+test('call-only Storyteller runs and restores a full game without connecting to PeerJS',async()=>{
+  const names=['Alex','Bo','Cam'];
+  const disk=storage(), activeLocks=new Set();
+  let peerAttempts=0;
+  class BlockedPeer {
+    constructor() {peerAttempts++;throw Error('PeerJS blocked');}
+  }
+  function localBrowser() {
+    const events=new EventTarget();
+    const locks={
+      async request(name,opts,callback) {
+        assert.equal(opts.ifAvailable,true);
+        if (activeLocks.has(name)) return callback(null);
+        activeLocks.add(name);
+        try {return await callback({name});}
+        finally {activeLocks.delete(name);}
+      }
+    };
+    return {
+      events, transport:createTableTransport({
+        location:{href:base}, Peer:BlockedPeer, localStorage:disk, sessionStorage:storage(), navigator:{locks},
+        addEventListener:events.addEventListener.bind(events)
+      })
+    };
+  }
+  const host=localBrowser();
+  const h=await call(host.transport,'/api/rooms',{name:'Storyteller',title:'Discord night',callOnlyTable:true});
+  assert.equal(h.status,201);assert.equal(h.view.callOnlyTable,true);
+  assert.equal(host.transport.inviteUrl(h.code),'');
+  for (const name of names) {
+    const state=await op(host,h,{type:'addCallSeat',name});
+    assert.equal(state.status,200);assert.equal(state.view.callOnlyTable,true);
+  }
+  let current=(await op(host,h)).view;
+  assert.deepEqual(current.players.map(p=>p.callOnly),[true,true,true]);
+  const [alex,bo]=current.players;
+  await op(host,h,{type:'deal',roles:['Lantern','Bell','Clock']});
+  await op(host,h,{type:'phase',phase:'night'});
+  await op(host,h,{type:'phase',phase:'day'});
+  current=(await op(host,h,{type:'nominate',nominatorId:alex.id,playerId:bo.id})).view;
+  const ballotId=current.ballot.id;
+  for (const voter of [alex,bo]) {
+    assert.equal((await op(host,h,{type:'callVote',ballotId,playerId:voter.id,yes:true})).status,200);
+  }
+  assert.equal((await op(host,h,{type:'closeBallot',ballotId})).view.blockId,bo.id);
+  assert.equal((await op(host,h,{type:'resolve',execute:true})).view.phase,'night');
+  assert.equal((await join(host,h.code,'Cannot join a disconnected table')).status,409);
+  await assert.rejects(host.transport.sendMedia(h,{type:'media:join',epoch:crypto.randomUUID(),camera:false,mic:false}),/call-only/);
+  const restored=localBrowser();
+  assert.equal((await op(restored,h)).status,409); // Original tab still owns the lock.
+  host.events.dispatchEvent(new Event('pagehide'));
+  await tick();
+  const resumed=await op(restored,h);
+  assert.equal(resumed.status,200);assert.equal(resumed.view.callOnlyTable,true);
+  assert.equal(resumed.view.players.find(p=>p.id===bo.id).alive,false);
+  assert.equal((await op(restored,h,{type:'end',outcome:'Town won'})).view.phase,'ended');
+  assert.equal((await op(restored,h,{type:'reset'})).view.callOnlyTable,true);
+  assert.equal(peerAttempts,0);
+  // Ordinary hosting still reports its connection failure instead of switching mode.
+  assert.equal((await mk(restored,'Regular host')).status,503);
+  assert.equal(peerAttempts,1);
+  restored.events.dispatchEvent(new Event('pagehide'));
 });

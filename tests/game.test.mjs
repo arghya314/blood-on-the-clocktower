@@ -59,10 +59,12 @@ test('night life changes remain hidden until dawn', () => {
   host({ type: 'phase', phase: 'night' });
   host({ type: 'life', playerId: a.id, alive: false });
   assert.equal(view().players[0].alive, false);
+  assert.equal(view().players[0].publicAlive, true);
   assert.equal(view(b).players[0].alive, true);
   assert.ok(!view(b).log.some(line => line.text.includes('dead')));
   host({ type: 'phase', phase: 'day' });
   assert.equal(view(b).players[0].alive, false);
+  assert.equal(view().players[0].publicAlive, false);
   assert.ok(view(b).log.some(line => line.text === 'Ari is now dead.'));
 });
 
@@ -153,4 +155,58 @@ test('public reference stays independent from the private deal', () => {
   host({ type: 'end', outcome: 'Completed' });
   host({ type: 'reset' });
   assert.deepEqual(view(a).script, reference);
+});
+
+test('call-only seats have no login token, share join validation, and survive resets', () => {
+  const { room, host, people: [a], act, view } = setup(['Ari']);
+  delete room.players[0].callOnly; // A room saved before call-only seats existed.
+  assert.equal(view().players[0].callOnly, false);
+  assert.throws(() => act(a, { type: 'addCallSeat', name: 'By phone' }), { status: 403 });
+  host({ type: 'addCallSeat', name: 'By phone' });
+  const manual = view().players[1];
+  assert.equal(manual.callOnly, true);
+  assert.equal(room.players[1].token, null);
+  assert.ok(!('token' in manual));
+  assert.throws(() => getView(room, null), { status: 401 });
+  assert.throws(() => getView(room, manual.id), { status: 401 });
+  assert.throws(() => joinRoom(room, { name: ' by PHONE ' }), { status: 409 });
+  assert.throws(() => host({ type: 'addCallSeat', name: 'aRi' }), { status: 409 });
+  assert.throws(() => host({ type: 'addCallSeat', name: ' ' }), { status: 400 });
+  for (let i = room.players.length; i < 25; i++) host({ type: 'addCallSeat', name: 'Seat ' + i });
+  assert.throws(() => host({ type: 'addCallSeat', name: 'Extra' }), { status: 409 });
+  assert.throws(() => joinRoom(room, { name: 'Extra' }), { status: 409 });
+  host({ type: 'phase', phase: 'night' });
+  assert.throws(() => host({ type: 'addCallSeat', name: 'Late' }), { status: 409 });
+  host({ type: 'end', outcome: 'Done' });
+  host({ type: 'reset' });
+  assert.deepEqual(view().players[1], manual);
+  assert.equal(room.players[1].token, null);
+});
+
+test('only the host can record manual votes, under the live ballot, count and ghost-vote rules', () => {
+  const { room, host, people: [a, b], act, start, view } = setup(['Ari','Bea']);
+  host({ type: 'addCallSeat', name: 'Cy by phone' });
+  const c = view().players.at(-1);
+  start();
+  host({ type: 'life', playerId: c.id, alive: false });
+  act(a, { type: 'nominate', playerId: b.id });
+  const ballotId = room.ballot.id;
+  const vote = { type: 'callVote', playerId: c.id, yes: true, ballotId };
+  assert.throws(() => act(a, vote), { status: 403 });
+  assert.throws(() => host({ ...vote, playerId: a.id }), { status: 403 });
+  assert.throws(() => host({ ...vote, ballotId: undefined }), { status: 409 });
+  assert.throws(() => host({ ...vote, yes: 'true' }), { status: 400 });
+  host(vote);
+  host({ ...vote, yes: false });
+  assert.deepEqual(view().ballot.yesIds, []);
+  host(vote);
+  host(vote);
+  assert.deepEqual(view().ballot.yesIds, [c.id]);
+  host({ type: 'advanceVote', currentId: c.id, ballotId });
+  assert.throws(() => host({ ...vote, yes: false }), { status: 409 });
+  host({ type: 'closeBallot', ballotId });
+  assert.equal(view().players.at(-1).ghostVote, false);
+  act(b, { type: 'nominate', playerId: a.id });
+  assert.throws(() => host(vote), { status: 409 });
+  assert.throws(() => host({ ...vote, ballotId: room.ballot.id }), { status: 409 });
 });
